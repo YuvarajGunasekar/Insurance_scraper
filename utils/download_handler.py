@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
-from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +10,8 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from config.settings import PROJECT_ROOT
-from utils.retry import is_transient_network_error
+from utils.artifacts import capture_screenshot
+from utils.retry import is_transient_network_error, wait_before_retry
 
 
 class DownloadError(RuntimeError):
@@ -43,6 +42,7 @@ def download_file(
 
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    screenshots_dir = PROJECT_ROOT / "screenshots"
 
     for attempt in range(1, max_attempts + 1):
         temporary_path = destination.with_name(
@@ -93,15 +93,29 @@ def download_file(
                 exc,
                 exc_info=True,
             )
-            _capture_timeout_screenshot(page, logger, url, destination.name)
+            capture_screenshot(
+                page,
+                screenshots_dir,
+                "download-error",
+                logger,
+                operation="capture_download_error",
+                context_url=url,
+                extra_file_name=destination.name,
+            )
             if attempt == max_attempts:
                 raise DownloadError(
                     f"Fetching {url} exceeded {timeout_ms} ms after "
                     f"{attempt} attempt(s): {exc}"
                 ) from exc
-            _wait_before_retry(
-                logger, url, destination.name, attempt, max_attempts,
-                backoff_seconds, exc,
+            wait_before_retry(
+                logger,
+                operation="download",
+                url=url,
+                file_name=destination.name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                backoff_seconds=backoff_seconds,
+                error=exc,
             )
         except PlaywrightError as exc:
             if not is_transient_network_error(exc) or attempt == max_attempts:
@@ -113,7 +127,15 @@ def download_file(
                     exc,
                     exc_info=True,
                 )
-                _capture_timeout_screenshot(page, logger, url, destination.name)
+                capture_screenshot(
+                    page,
+                    screenshots_dir,
+                    "download-error",
+                    logger,
+                    operation="capture_download_error",
+                    context_url=url,
+                    extra_file_name=destination.name,
+                )
                 raise DownloadError(f"Could not fetch {url}: {exc}") from exc
             logger.warning(
                 "Temporary file-fetch network failure | operation=download | "
@@ -122,9 +144,15 @@ def download_file(
                 destination.name,
                 exc,
             )
-            _wait_before_retry(
-                logger, url, destination.name, attempt, max_attempts,
-                backoff_seconds, exc,
+            wait_before_retry(
+                logger,
+                operation="download",
+                url=url,
+                file_name=destination.name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                backoff_seconds=backoff_seconds,
+                error=exc,
             )
         except DownloadError as exc:
             logger.error(
@@ -154,7 +182,15 @@ def download_file(
                 destination.name,
                 exc,
             )
-            _capture_timeout_screenshot(page, logger, url, destination.name)
+            capture_screenshot(
+                page,
+                screenshots_dir,
+                "download-error",
+                logger,
+                operation="capture_download_error",
+                context_url=url,
+                extra_file_name=destination.name,
+            )
             raise DownloadError(f"Unexpected error while fetching {url}: {exc}") from exc
         finally:
             if response is not None:
@@ -178,53 +214,3 @@ def download_file(
                 )
 
     raise DownloadError(f"Fetching {url} failed after {max_attempts} attempts.")
-
-
-def _wait_before_retry(
-    logger: logging.Logger,
-    url: str,
-    file_name: str,
-    attempt: int,
-    max_attempts: int,
-    backoff_seconds: float,
-    error: Exception,
-) -> None:
-    delay = min(backoff_seconds * (2 ** (attempt - 1)), 30)
-    logger.warning(
-        "Retrying file fetch | operation=download | url=%s | file=%s | "
-        "next_attempt=%d/%d | delay_seconds=%.2f | error=%s",
-        url,
-        file_name,
-        attempt + 1,
-        max_attempts,
-        delay,
-        error,
-    )
-    if delay:
-        time.sleep(delay)
-
-
-def _capture_timeout_screenshot(
-    page: Page, logger: logging.Logger, url: str, file_name: str
-) -> None:
-    screenshot_directory = PROJECT_ROOT / "screenshots"
-    timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
-    screenshot_path = screenshot_directory / f"download-error-{timestamp}.png"
-    try:
-        screenshot_directory.mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(screenshot_path), full_page=True)
-    except Exception:
-        logger.exception(
-            "Screenshot capture failed | operation=capture_download_error | "
-            "url=%s | file=%s",
-            url,
-            file_name,
-        )
-        return
-    logger.info(
-        "Screenshot captured | operation=capture_download_error | "
-        "url=%s | file=%s | screenshot=%s",
-        url,
-        file_name,
-        screenshot_path.name,
-    )

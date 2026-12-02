@@ -8,15 +8,21 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from api.routes import router
-from api.service import get_api_logger
 from api.login_tasks import LoginTaskManager
+from api.routes import router
+from api.service import _config_value, get_api_logger
 from api.task_manager import TaskManager
+from db.connection import close_pool
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger = get_api_logger()
+    if not _config_value("API_AUTH_TOKEN"):
+        logger.warning(
+            "API_AUTH_TOKEN is not configured; endpoints are running unauthenticated "
+            "(loopback-only recommended)."
+        )
     app.state.task_manager = TaskManager(logger)
     app.state.login_task_manager = LoginTaskManager(logger)
     logger.info("API server started | operation=start_api")
@@ -25,6 +31,7 @@ async def lifespan(app: FastAPI):
     finally:
         app.state.task_manager.shutdown()
         app.state.login_task_manager.shutdown()
+        close_pool()
         logger.info("API server stopped | operation=stop_api")
 
 

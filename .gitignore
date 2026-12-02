@@ -2,6 +2,7 @@
 # .env holds the portal login, database password and customer details.
 .env
 .env.*
+/env
 !.env.example
 # Saved login session cookies (grants access to the logged-in account).
 .auth/

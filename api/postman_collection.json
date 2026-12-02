@@ -13,7 +13,7 @@
     },
     {
       "key": "website_url",
-      "value": "https://sz.indusindinsurance.co.in/",
+      "value": "https://authorized.example/",
       "type": "string"
     },
     {
@@ -74,7 +74,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+          "raw": "{}",
           "options": {
             "raw": {
               "language": "json"
@@ -82,7 +82,7 @@
           }
         },
         "url": "{{api_base_url}}/api/scrape",
-        "description": "Submits an authorized scrape job and saves the returned task_id as a collection variable."
+        "description": "Submits an authorized scrape job reading all credentials, target URL, and quote inputs dynamically from the DB."
       },
       "response": []
     },
@@ -122,7 +122,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"website_url\": \"{{website_url}}\",\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+          "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
           "options": {
             "raw": {
               "language": "json"
@@ -130,7 +130,7 @@
           }
         },
         "url": "{{api_base_url}}/api/login",
-        "description": "Opens a visible browser and fills URL/credentials. Enter CAPTCHA manually in the browser, then call Continue Manual Login."
+        "description": "Accepts username & password, loads URL & all automation inputs dynamically from DB, handles CAPTCHA, and runs full end-to-end automation."
       },
       "response": []
     },

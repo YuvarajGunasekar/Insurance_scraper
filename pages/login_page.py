@@ -9,37 +9,36 @@ import logging
 import os
 import re
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
+from threading import Lock
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from config.portal_config import PortalConfig
 from config.settings import PROJECT_ROOT, Settings
+from utils.artifacts import capture_screenshot
 
-# Saved login cookies, so the CAPTCHA is only needed when the session has expired.
-# This file grants access to the logged-in account: keep it local and out of Git.
-SESSION_FILE = PROJECT_ROOT / ".auth" / "session.json"
-
-# ---------------------------------------------------------------------------
-# CAPTCHA OCR helpers  (ddddocr primary + Tesseract fallback)
-# ---------------------------------------------------------------------------
 _TESSERACT_CMD: str | None = None
-
-# Singleton ddddocr instance — loading the ONNX model once is expensive (~1 s).
 _DDDD_OCR_INSTANCE = None
+_OCR_INIT_LOCK = Lock()
+_SESSION_WRITE_LOCK = Lock()
 
 
 def _get_dddd_ocr():
-    """Return a cached ddddocr.DdddOcr instance, or None if not installed."""
+    """Return a cached ddddocr.DdddOcr instance in a thread-safe manner."""
     global _DDDD_OCR_INSTANCE
     if _DDDD_OCR_INSTANCE is not None:
         return _DDDD_OCR_INSTANCE
-    try:
-        import ddddocr
-        _DDDD_OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
-        return _DDDD_OCR_INSTANCE
-    except Exception:
-        return None
+    with _OCR_INIT_LOCK:
+        if _DDDD_OCR_INSTANCE is not None:
+            return _DDDD_OCR_INSTANCE
+        try:
+            import ddddocr
+
+            _DDDD_OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
+            return _DDDD_OCR_INSTANCE
+        except Exception:
+            return None
 
 
 def _find_tesseract() -> str:
@@ -48,80 +47,79 @@ def _find_tesseract() -> str:
     if _TESSERACT_CMD:
         return _TESSERACT_CMD
 
-    # Explicit override via env var
     env_path = os.getenv("TESSERACT_CMD", "").strip()
     if env_path and Path(env_path).is_file():
         _TESSERACT_CMD = env_path
         return _TESSERACT_CMD
 
-    # Common Windows install location
     win_default = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
     if win_default.is_file():
         _TESSERACT_CMD = str(win_default)
         return _TESSERACT_CMD
 
-    # Assume it's on PATH (Linux / macOS / manually configured Windows)
     _TESSERACT_CMD = "tesseract"
     return _TESSERACT_CMD
 
 
-def _solve_with_ddddocr(image_bytes: bytes, logger: logging.Logger) -> str:
-    """Use ddddocr (deep-learning CAPTCHA solver) on raw PNG bytes.
+def _ocr_dependencies_available() -> bool:
+    """Return True if either ddddocr or Pillow+numpy+pytesseract is available."""
+    if _get_dddd_ocr() is not None:
+        return True
+    try:
+        import numpy  # noqa: F401
+        import pytesseract  # noqa: F401
+        from PIL import Image  # noqa: F401
 
-    ddddocr is specifically trained for distorted/noisy CAPTCHA images and
-    achieves much higher accuracy than Tesseract on this CAPTCHA style.
-    Returns an uppercase string, or '' on failure.
-    """
+        return True
+    except ImportError:
+        return False
+
+
+def _solve_with_ddddocr(image_bytes: bytes, logger: logging.Logger) -> str:
+    """Use ddddocr on raw PNG bytes and return uppercase letters, or '' on failure."""
     ocr = _get_dddd_ocr()
     if ocr is None:
         return ""
     try:
         result: str = ocr.classification(image_bytes)
-        # Normalize to uppercase letters only (the CAPTCHA is always A-Z)
         cleaned = re.sub(r"[^A-Za-z]", "", result).upper()
         if cleaned:
-            logger.info("ddddocr CAPTCHA result: '%s' (raw='%s')", cleaned, result)
+            logger.info("ddddocr CAPTCHA result length=%d", len(cleaned))
         return cleaned
     except Exception as exc:
         logger.warning("ddddocr failed: %s", exc)
         return ""
 
 
-def _ocr_captcha_image(image_bytes: bytes, logger: logging.Logger) -> str:
-    """Solve a CAPTCHA image using ddddocr (primary) then Tesseract (fallback).
-
-    Strategy:
-      1. ddddocr — deep-learning model trained on noisy/styled CAPTCHAs.
-         Returns immediately if it produces a 4-letter result (the expected
-         length for IndusInd SmartZone CAPTCHAs).
-      2. Tesseract multi-variant majority vote — used only when ddddocr
-         returns fewer than 4 letters (very rare).
-
-    IndusInd SmartZone CAPTCHAs are always exactly 4 uppercase letters (A-Z).
-    """
-    # ── Stage 1: ddddocr (primary — fast, accurate on styled CAPTCHAs) ──────
+def _ocr_captcha_image(
+    image_bytes: bytes,
+    logger: logging.Logger,
+    *,
+    expected_length: int = 4,
+    save_debug: bool = False,
+    screenshots_dir: Path | None = None,
+) -> str:
+    """Solve a CAPTCHA image using ddddocr (primary) then Tesseract (fallback)."""
     dddd_result = _solve_with_ddddocr(image_bytes, logger)
-    if len(dddd_result) == 4:
+    if len(dddd_result) == expected_length:
         return dddd_result
 
     if dddd_result:
-        # ddddocr got something but not 4 chars — keep it as a fallback candidate
         logger.info(
-            "ddddocr returned '%s' (%d chars, expected 4); trying Tesseract.",
-            dddd_result, len(dddd_result),
+            "ddddocr returned %d chars (expected %d); trying Tesseract.",
+            len(dddd_result),
+            expected_length,
         )
     else:
         logger.info("ddddocr returned empty result; trying Tesseract.")
 
-    # ── Stage 2: Tesseract multi-variant majority vote (fallback) ────────────
     try:
         from collections import Counter
-        from PIL import Image, ImageEnhance, ImageOps
-        import pytesseract
         import numpy as np
+        import pytesseract
+        from PIL import Image, ImageEnhance, ImageOps
     except ImportError as exc:
-        logger.error("Pillow or pytesseract is not installed.")
-        # If we have a partial ddddocr result, use it rather than failing
+        logger.error("Pillow, numpy, or pytesseract is not installed.")
         if dddd_result:
             return dddd_result
         raise RuntimeError("CAPTCHA OCR dependencies missing") from exc
@@ -133,57 +131,71 @@ def _ocr_captcha_image(image_bytes: bytes, logger: logging.Logger) -> str:
         raw_img = raw_img.convert("RGB")
 
     w, h = raw_img.size
-    # Scale up 3× with bicubic interpolation for Tesseract
     scaled = raw_img.resize((w * 3, h * 3), Image.BICUBIC)
-
-    # Extract Red channel (best glyph isolation on IndusInd) and Grayscale
     r, _, _ = scaled.split()
     gray = scaled.convert("L")
 
-    # Invert if the background is dark
     if np.mean(np.array(r)) < 127:
         r = ImageOps.invert(r)
     if np.mean(np.array(gray)) < 127:
         gray = ImageOps.invert(gray)
 
-    # Save debug image for troubleshooting
-    debug_path = PROJECT_ROOT / "screenshots" / "_captcha_debug.png"
-    try:
-        debug_path.parent.mkdir(parents=True, exist_ok=True)
-        r.save(str(debug_path))
-    except Exception:
-        pass
+    if save_debug:
+        target_dir = screenshots_dir or (PROJECT_ROOT / "screenshots")
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            r.save(str(target_dir / "_captcha_debug.png"))
+        except Exception:
+            pass
 
-    # Create high-confidence padded variants
     pad_px = 15
-    padded_r = ImageOps.expand(r, border=pad_px, fill="white")
-    padded_gray = ImageOps.expand(gray, border=pad_px, fill="white")
-
-    enhanced_r = ImageOps.expand(ImageEnhance.Contrast(r).enhance(2.0), border=pad_px, fill="white")
-    enhanced_gray = ImageOps.expand(ImageEnhance.Contrast(gray).enhance(2.0), border=pad_px, fill="white")
-
-    thresh_r_140 = ImageOps.expand(r.point(lambda p: 255 if p > 140 else 0, "1").convert("L"), border=pad_px, fill="white")
-    thresh_g_140 = ImageOps.expand(gray.point(lambda p: 255 if p > 140 else 0, "1").convert("L"), border=pad_px, fill="white")
-    thresh_r_155 = ImageOps.expand(r.point(lambda p: 255 if p > 155 else 0, "1").convert("L"), border=pad_px, fill="white")
-
     variants = [
-        ("red", padded_r),
-        ("red_enhanced", enhanced_r),
-        ("thresh_r_140", thresh_r_140),
-        ("gray_enhanced", enhanced_gray),
-        ("thresh_g_140", thresh_g_140),
-        ("thresh_r_155", thresh_r_155),
-        ("gray", padded_gray),
+        ("red", ImageOps.expand(r, border=pad_px, fill="white")),
+        (
+            "red_enhanced",
+            ImageOps.expand(ImageEnhance.Contrast(r).enhance(2.0), border=pad_px, fill="white"),
+        ),
+        (
+            "thresh_r_140",
+            ImageOps.expand(
+                r.point(lambda p: 255 if p > 140 else 0, "1").convert("L"),
+                border=pad_px,
+                fill="white",
+            ),
+        ),
+        (
+            "gray_enhanced",
+            ImageOps.expand(
+                ImageEnhance.Contrast(gray).enhance(2.0), border=pad_px, fill="white"
+            ),
+        ),
+        (
+            "thresh_g_140",
+            ImageOps.expand(
+                gray.point(lambda p: 255 if p > 140 else 0, "1").convert("L"),
+                border=pad_px,
+                fill="white",
+            ),
+        ),
+        (
+            "thresh_r_155",
+            ImageOps.expand(
+                r.point(lambda p: 255 if p > 155 else 0, "1").convert("L"),
+                border=pad_px,
+                fill="white",
+            ),
+        ),
+        ("gray", ImageOps.expand(gray, border=pad_px, fill="white")),
     ]
 
-    _WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    configs = [
-        f"--oem 3 --psm 6 -c tessedit_char_whitelist={_WHITELIST}",
-        f"--oem 3 --psm 7 -c tessedit_char_whitelist={_WHITELIST}",
-        f"--oem 3 --psm 8 -c tessedit_char_whitelist={_WHITELIST}",
-    ]
+    whitelist = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    configs = (
+        f"--oem 3 --psm 6 -c tessedit_char_whitelist={whitelist}",
+        f"--oem 3 --psm 7 -c tessedit_char_whitelist={whitelist}",
+        f"--oem 3 --psm 8 -c tessedit_char_whitelist={whitelist}",
+    )
 
-    candidates_4char: list[str] = []
+    candidates_expected: list[str] = []
     all_candidates: list[str] = []
 
     for v_name, v_img in variants:
@@ -195,69 +207,42 @@ def _ocr_captcha_image(image_bytes: bytes, logger: logging.Logger) -> str:
                 continue
 
             all_candidates.append(cleaned)
-            if len(cleaned) == 4:
-                candidates_4char.append(cleaned)
-                counts = Counter(candidates_4char)
+            if len(cleaned) == expected_length:
+                candidates_expected.append(cleaned)
+                counts = Counter(candidates_expected)
                 top, freq = counts.most_common(1)[0]
                 if freq >= 2:
                     logger.info(
-                        "CAPTCHA Tesseract consensus: '%s' (freq=%d/%d, variant=%s, psm=%s)",
-                        top, freq, len(candidates_4char), v_name, psm,
+                        "CAPTCHA Tesseract consensus reached (freq=%d/%d, variant=%s, psm=%s)",
+                        freq,
+                        len(candidates_expected),
+                        v_name,
+                        psm,
                     )
                     return top
 
-    # Tesseract fallback: most common 4-char result
-    if candidates_4char:
-        counts = Counter(candidates_4char)
-        top, freq = counts.most_common(1)[0]
+    if candidates_expected:
+        top, freq = Counter(candidates_expected).most_common(1)[0]
         logger.info(
-            "CAPTCHA Tesseract 4-char majority: '%s' (freq=%d/%d)",
-            top, freq, len(candidates_4char),
+            "CAPTCHA Tesseract majority selected (freq=%d/%d)",
+            freq,
+            len(candidates_expected),
         )
         return top
 
-    # Last resort: use ddddocr partial result or any Tesseract text
     if dddd_result:
-        logger.info("Using ddddocr partial result '%s' as last resort.", dddd_result)
         return dddd_result
 
     if all_candidates:
-        counts = Counter(all_candidates)
-        top, freq = counts.most_common(1)[0]
-        logger.info("CAPTCHA Tesseract fallback: '%s' (freq=%d/%d)", top, freq, len(all_candidates))
+        top, _ = Counter(all_candidates).most_common(1)[0]
         return top
 
     logger.warning("CAPTCHA OCR produced no usable text across all solvers.")
     return ""
 
 
-# ---------------------------------------------------------------------------
-# CAPTCHA image selectors — ordered by likelihood on the IndusInd SmartZone
-# login page.  The script tries each selector until it finds the CAPTCHA
-# image element.
-# ---------------------------------------------------------------------------
-_CAPTCHA_IMAGE_SELECTORS = [
-    "#imgCaptcha",                              # most common id
-    "#CaptchaImage",                            # alternate id
-    "img[src*='Captcha']",                      # src-based
-    "img[src*='captcha']",                      # src-based (lowercase)
-    "img[src*='CaptchaImage']",                 # src-based (full handler)
-    "#CaptchaInputText ~ img",                  # img sibling of the input
-    "#CaptchaInputText + img",                  # img immediately after input
-    "img[alt*='captcha' i]",                    # alt attribute
-    ".captcha-image img",                       # generic wrapper class
-    "#divCaptcha img",                          # div wrapper id
-    "img[id*='captcha' i]",                     # any id containing "captcha"
-]
-
-
 class LoginPage:
-    """Encapsulate login-page selectors and user-facing login interactions.
-
-    The CAPTCHA is solved automatically using OCR (Tesseract).  When OCR fails
-    after ``max_captcha_attempts``, the page falls back to asking a human in
-    the terminal (if ``allow_manual_captcha_fallback`` is enabled in settings).
-    """
+    """Encapsulate login-page selectors and user-facing login interactions."""
 
     def __init__(
         self,
@@ -265,31 +250,56 @@ class LoginPage:
         settings: Settings,
         logger: logging.Logger,
         captcha_wait: Callable[[], None] | None = None,
+        portal_config: PortalConfig | None = None,
     ) -> None:
         self.page = page
         self.settings = settings
         self.logger = logger
         self._captcha_wait = captcha_wait
-        self.screenshots_directory = PROJECT_ROOT / "screenshots"
+        self.portal = portal_config or PortalConfig.from_env()
+        self.screenshots_directory: Path = (
+            getattr(settings, "screenshots_dir", None) or (PROJECT_ROOT / "screenshots")
+        )
+        self.session_directory: Path = (
+            getattr(settings, "session_dir", None) or (PROJECT_ROOT / ".auth")
+        )
+        self._login_path_marker: str = (
+            getattr(settings, "login_path_marker", "") or self.portal.login_path_marker
+        )
+        # Cache frequently used timeouts to avoid repeated getattr calls.
+        self._timeout_ms: int = int(getattr(settings, "timeout_ms", 10000))
+        self._nav_timeout_ms: int = int(getattr(settings, "navigation_timeout_ms", 60000))
+        self._ui_settle_ms: int = int(getattr(settings, "ui_settle_ms", 200))
+        self._max_captcha_attempts: int = int(getattr(settings, "max_captcha_attempts", 10))
+        self._allow_manual_captcha_fallback: bool = bool(
+            getattr(settings, "allow_manual_captcha_fallback", True)
+        )
 
-    # ------------------------------------------------------------------
-    # Navigation
-    # ------------------------------------------------------------------
+    def _session_file(self) -> Path:
+        owner = self._session_owner()
+        return self.session_directory / f"session-{owner[:16]}.json"
 
     def open(self) -> None:
         """Navigate to the configured login page."""
         self.logger.info("Opening configured login page.")
-        timeout = getattr(self.settings, "navigation_timeout_ms", 60000)
         try:
-            self.page.goto(self.settings.base_url, wait_until="domcontentloaded", timeout=timeout)
+            self.page.goto(
+                self.settings.base_url,
+                wait_until="domcontentloaded",
+                timeout=self._nav_timeout_ms,
+            )
         except PlaywrightTimeoutError:
-            self.logger.warning("domcontentloaded timed out navigating to login page; retrying with wait_until='commit'...")
-            self.page.goto(self.settings.base_url, wait_until="commit", timeout=timeout)
-        self.page.locator(self.settings.username_selector).wait_for(state="visible", timeout=timeout)
-
-    # ------------------------------------------------------------------
-    # Credentials
-    # ------------------------------------------------------------------
+            self.logger.warning(
+                "domcontentloaded timed out; retrying with wait_until='commit'."
+            )
+            self.page.goto(
+                self.settings.base_url,
+                wait_until="commit",
+                timeout=self._nav_timeout_ms,
+            )
+        self.page.locator(self.settings.username_selector).wait_for(
+            state="visible", timeout=self._nav_timeout_ms
+        )
 
     def enter_credentials(self) -> None:
         """Fill the username and password without logging either value."""
@@ -310,62 +320,58 @@ class LoginPage:
         except Exception:
             pass
 
-    # ------------------------------------------------------------------
-    # Automatic CAPTCHA solving
-    # ------------------------------------------------------------------
-
-    def _find_captcha_image_element(self):
-        """Locate the CAPTCHA image element on the page.
-
-        Tries a list of common selectors and also does a JS-based fallback
-        search for any ``<img>`` whose src or id contains 'captcha'.
-        """
-        for selector in _CAPTCHA_IMAGE_SELECTORS:
+    def _screenshot_captcha_image(self) -> bytes | None:
+        """Take a screenshot of the CAPTCHA image element and dispose JS handles cleanly."""
+        for selector in self.portal.captcha_image_selectors:
             try:
                 loc = self.page.locator(selector).first
                 if loc.count() and loc.is_visible():
                     self.logger.info("Found CAPTCHA image via selector: %s", selector)
-                    return loc
+                    return loc.screenshot(type="png")
             except Exception:
                 continue
 
-        # JS fallback: find any visible <img> with 'captcha' in src/id/alt
-        handle = self.page.evaluate_handle("""() => {
-            const imgs = Array.from(document.querySelectorAll('img'));
-            for (const img of imgs) {
-                const attrs = [img.src, img.id, img.alt, img.className].join(' ').toLowerCase();
-                if (attrs.includes('captcha') && img.getClientRects().length > 0) {
-                    return img;
+        handle = self.page.evaluate_handle(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('img'));
+                for (const img of imgs) {
+                    const attrs = [img.src, img.id, img.alt, img.className].join(' ').toLowerCase();
+                    if (attrs.includes('captcha') && img.getClientRects().length > 0) {
+                        return img;
+                    }
                 }
-            }
-            return null;
-        }""")
-        element = handle.as_element()
-        if element:
-            self.logger.info("Found CAPTCHA image via JS fallback search.")
-            return element
-
-        self.logger.warning("Could not locate the CAPTCHA image element on the page.")
-        return None
-
-    def _screenshot_captcha_image(self) -> bytes | None:
-        """Take a screenshot of just the CAPTCHA image element and return PNG bytes."""
-        el = self._find_captcha_image_element()
-        if el is None:
-            return None
+                return null;
+            }"""
+        )
         try:
-            return el.screenshot(type="png")
+            element = handle.as_element()
+            if element is None:
+                self.logger.warning("Could not locate the CAPTCHA image element on the page.")
+                return None
+            self.logger.info("Found CAPTCHA image via JS fallback search.")
+            return element.screenshot(type="png")
         except Exception as exc:
             self.logger.warning("Could not screenshot the CAPTCHA image: %s", exc)
             return None
+        finally:
+            try:
+                handle.dispose()
+            except Exception:
+                pass
 
     def _solve_captcha_ocr(self) -> str | None:
-        """Attempt to read the CAPTCHA text using OCR.  Returns None on failure."""
+        """Attempt to read the CAPTCHA text using OCR. Returns None on failure."""
         image_bytes = self._screenshot_captcha_image()
         if not image_bytes:
             return None
         try:
-            text = _ocr_captcha_image(image_bytes, self.logger)
+            text = _ocr_captcha_image(
+                image_bytes,
+                self.logger,
+                expected_length=self.portal.captcha_expected_length,
+                save_debug=bool(getattr(self.settings, "debug_save_captcha_image", False)),
+                screenshots_dir=self.screenshots_directory,
+            )
             if text:
                 return text
             self.logger.warning("OCR returned empty text for the CAPTCHA image.")
@@ -375,98 +381,124 @@ class LoginPage:
             return None
 
     def _refresh_captcha(self) -> None:
-        """Click the CAPTCHA refresh button if one exists, otherwise do nothing.
-
-        Many sites show a small refresh/reload icon next to the CAPTCHA image.
-        """
-        refresh_selectors = [
-            "#btnRefreshCaptcha",
-            "#imgRefreshCaptcha",
-            "#refreshCaptcha",
-            "a[onclick*='Captcha']",
-            "img[onclick*='Captcha']",
-            "[id*='refresh' i][id*='captcha' i]",
-            ".captcha-refresh",
-            "a.captcha-reload",
-            "#imgCaptcha",  # clicking the image itself often refreshes it
-        ]
-        for selector in refresh_selectors:
+        """Click the CAPTCHA refresh button if one exists and wait for image reload."""
+        for selector in self.portal.captcha_refresh_selectors:
             try:
                 loc = self.page.locator(selector).first
-                if loc.count() and loc.is_visible():
-                    loc.click()
-                    self.page.wait_for_timeout(1000)
-                    self.logger.info("Refreshed CAPTCHA image via: %s", selector)
-                    return
+                if not (loc.count() and loc.is_visible()):
+                    continue
+                old_src = None
+                try:
+                    old_src = self.page.evaluate(
+                        """() => {
+                            const img = document.querySelector(
+                                '#imgCaptcha, #CaptchaImage, img[src*="aptcha"]'
+                            );
+                            return img ? img.getAttribute('src') : null;
+                        }"""
+                    )
+                except Exception:
+                    pass
+                loc.click()
+                if old_src is not None:
+                    try:
+                        self.page.wait_for_function(
+                            """(prev) => {
+                                const img = document.querySelector(
+                                    '#imgCaptcha, #CaptchaImage, img[src*="aptcha"]'
+                                );
+                                return !img || (img.complete && img.getAttribute('src') !== prev);
+                            }""",
+                            arg=old_src,
+                            timeout=max(1000, self._ui_settle_ms * 5),
+                        )
+                    except PlaywrightTimeoutError:
+                        pass
+                self.logger.info("Refreshed CAPTCHA image via: %s", selector)
+                return
             except Exception:
                 continue
         self.logger.debug("No CAPTCHA refresh button found; will rely on page reload.")
 
     def handle_captcha(self) -> None:
-        """Automatically solve the CAPTCHA using OCR and fill the input field.
-
-        Retries up to ``settings.max_captcha_attempts`` times.  If all OCR
-        attempts fail and ``allow_manual_captcha_fallback`` is True, falls
-        back to the original manual entry flow.
-        """
+        """Solve the CAPTCHA automatically with OCR; fall back to manual entry if OCR fails."""
         selector = self.settings.captcha_selector
         if not selector:
-            self.logger.info("No CAPTCHA selector configured; continuing without CAPTCHA interaction.")
+            self.logger.info("No CAPTCHA selector configured; skipping CAPTCHA handling.")
             return
 
-        self.page.locator(selector).wait_for(state="visible")
+        self.page.locator(selector).wait_for(state="visible", timeout=self._timeout_ms)
 
-        max_attempts = getattr(self.settings, "max_captcha_attempts", 10)
-        allow_fallback = getattr(self.settings, "allow_manual_captcha_fallback", True)
+        if not _ocr_dependencies_available():
+            if self._allow_manual_captcha_fallback:
+                self.logger.info(
+                    "OCR dependencies not installed; waiting for manual CAPTCHA entry."
+                )
+                self._manual_captcha_fallback()
+                return
+            raise RuntimeError(
+                "CAPTCHA OCR dependencies are missing and manual fallback is disabled."
+            )
 
-        for attempt in range(1, max_attempts + 1):
+        # Wait until the CAPTCHA image has fully loaded before screenshotting.
+        captcha_img_selectors = list(self.portal.captcha_image_selectors[:5])
+        self._wait_for_captcha_image(captcha_img_selectors, timeout=min(self._timeout_ms, 5000))
+
+        for attempt in range(1, self._max_captcha_attempts + 1):
             self.logger.info(
-                "CAPTCHA OCR attempt %d of %d", attempt, max_attempts
+                "CAPTCHA OCR attempt %d of %d", attempt, self._max_captcha_attempts
             )
             captcha_text = self._solve_captcha_ocr()
             if captcha_text:
-                # Clear any previous value and type the OCR result
                 captcha_input = self.page.locator(selector)
                 captcha_input.fill("")
                 captcha_input.fill(captcha_text)
                 self.logger.info(
-                    "Filled CAPTCHA input with OCR result: '%s'", captcha_text
+                    "Filled CAPTCHA input with OCR result (length=%d).", len(captcha_text)
                 )
-                return  # Credentials + CAPTCHA filled → ready to submit
+                return
 
-            # OCR failed — refresh the CAPTCHA and retry
             self.logger.warning(
                 "CAPTCHA OCR attempt %d produced no usable text; refreshing.", attempt
             )
             self._refresh_captcha()
-            self.page.wait_for_timeout(500)
+            self._wait_for_captcha_image(captcha_img_selectors, timeout=min(self._timeout_ms, 3000))
 
-        # All OCR attempts exhausted
-        if allow_fallback:
+        if self._allow_manual_captcha_fallback:
             self.logger.warning(
-                "All %d CAPTCHA OCR attempts failed. Falling back to manual entry.",
-                max_attempts,
+                "All %d CAPTCHA OCR attempts failed; falling back to manual entry.",
+                self._max_captcha_attempts,
             )
             self._manual_captcha_fallback()
         else:
             raise RuntimeError(
-                f"CAPTCHA could not be solved after {max_attempts} OCR attempts "
+                f"CAPTCHA could not be solved after {self._max_captcha_attempts} OCR attempts "
                 "and manual fallback is disabled."
             )
 
+    def _wait_for_captcha_image(self, selectors: list[str], *, timeout: int) -> None:
+        """Block until one of the CAPTCHA image selectors reports a fully loaded image."""
+        try:
+            self.page.wait_for_function(
+                """(sels) => sels.some(sel => {
+                    const img = document.querySelector(sel);
+                    return img && img.complete && img.naturalWidth > 0
+                        && img.getClientRects().length > 0;
+                })""",
+                arg=selectors,
+                timeout=timeout,
+            )
+        except PlaywrightTimeoutError:
+            pass
+
     def _manual_captcha_fallback(self) -> None:
-        """Fall back to the original manual CAPTCHA entry when OCR fails."""
+        """Fall back to manual CAPTCHA entry when OCR fails."""
         self.logger.info("Waiting for the CAPTCHA to be entered manually in the browser.")
         (self._captcha_wait or self._wait_for_terminal_confirmation)()
 
-    # Keep the old method name so callers that referenced it directly still work.
-    def handle_manual_captcha(self) -> None:
-        """Backward-compatible alias — now attempts OCR first."""
-        self.handle_captcha()
-
     @staticmethod
     def _wait_for_terminal_confirmation() -> None:
-        """Default pause: ask the person at the terminal to press Enter when done."""
+        """Ask the operator at the terminal to press Enter when done."""
         try:
             input("Enter the CAPTCHA in the browser window, then press Enter here to continue... ")
         except EOFError as exc:
@@ -474,19 +506,20 @@ class LoginPage:
                 "Manual CAPTCHA entry needs an interactive terminal (for pytest, use -s)."
             ) from exc
 
-    # ------------------------------------------------------------------
-    # Form submission
-    # ------------------------------------------------------------------
-
     def submit_and_check(self) -> bool:
-        """Submit the form and determine its result using configured page markers or URL redirect."""
-        # Ensure credentials were not cleared by CAPTCHA refresh or postbacks
+        """Submit the login form and determine success or failure."""
         self.ensure_credentials()
+        starting_url = self.page.url
 
-        # The person typing the CAPTCHA may also press Enter or click Log In
-        # themselves, in which case the form is already gone.
+        # Skip clicking if the user already left the login page manually.
+        already_navigated = bool(
+            self._login_path_marker and self._login_path_marker not in self.page.url
+        )
+
         login_button = self.page.locator(self.settings.login_button_selector).first
-        if login_button.is_visible():
+        if already_navigated:
+            self.logger.info("User already left the login page; skipping login-button click.")
+        elif login_button.is_visible():
             self.logger.info("Submitting login form.")
             try:
                 login_button.click()
@@ -495,43 +528,98 @@ class LoginPage:
                     raise
                 self.logger.info("Login form was submitted in the browser while clicking.")
         else:
-            self.logger.info("Login form was already submitted in the browser; checking the result.")
+            self.logger.info("Login button not visible; assuming already submitted.")
 
-        # Wait up to 6 seconds for either redirect away from IMDLogin OR error banner
+        success_sel = (self.settings.success_selector or "").strip()
+        failure_sel = (self.settings.failure_selector or "").strip()
+        err_selectors = list(self.portal.login_error_selectors)
+        if failure_sel and failure_sel not in err_selectors:
+            err_selectors.insert(0, failure_sel)
+        error_markers = list(self.portal.login_error_markers)
+
+        # Shared JS args — built once, passed to both wait and evaluate calls.
+        js_args = {
+            "startingUrl": starting_url,
+            "successSelector": success_sel,
+            "failureSelector": failure_sel,
+            "loginMarker": self._login_path_marker,
+            "errorSelectors": err_selectors,
+            "errorMarkers": error_markers,
+        }
+
+        # Inline isVisible helper — defined once, referenced in both JS snippets.
+        _is_visible_js = """
+            const isVisible = sel => {
+                if (!sel) return false;
+                const el = document.querySelector(sel);
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                return el.getClientRects().length > 0 &&
+                    st.visibility !== 'hidden' && st.display !== 'none';
+            };
+        """
+
         try:
             self.page.wait_for_function(
-                """() => {
+                f"""args => {{
+                    {_is_visible_js}
+                    if (isVisible(args.successSelector)) return true;
+                    if (isVisible(args.failureSelector)) return true;
                     const url = window.location.href;
-                    if (!url.includes('IMDLogin')) return true;
-                    const err = document.querySelector('.validation-summary-errors, #lblError, [id*="Error"], [id*="error"], .alert-danger');
-                    if (err && err.innerText && err.innerText.trim()) return true;
-                    const body = document.body ? document.body.innerText : '';
-                    if (body.includes('does not match') || body.includes('Invalid Captcha') || body.includes('invalid') || body.includes('check your user name')) {
-                        return true;
-                    }
-                    return false;
-                }""",
-                timeout=6000,
+                    if (args.loginMarker && !url.includes(args.loginMarker)) return true;
+                    if (!args.loginMarker && url !== args.startingUrl) return true;
+                    for (const sel of args.errorSelectors) {{
+                        const err = document.querySelector(sel);
+                        if (err && err.innerText && err.innerText.trim()) return true;
+                    }}
+                    const body = document.body ? document.body.innerText.toLowerCase() : '';
+                    return args.errorMarkers.some(m => body.includes(m));
+                }}""",
+                arg=js_args,
+                timeout=self._timeout_ms,
             )
         except PlaywrightTimeoutError:
             pass
 
-        if "IMDLogin" not in self.page.url:
-            login_succeeded = True
-        else:
-            # Check if any error text is visible
-            err_text = self.page.evaluate("""() => {
-                const el = document.querySelector('.validation-summary-errors, #lblError, [id*="Error"], [id*="error"], .alert-danger');
-                if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
+        outcome_eval = self.page.evaluate(
+            f"""args => {{
+                {_is_visible_js}
+                if (isVisible(args.successSelector))
+                    return {{ ok: true, reason: 'success_selector' }};
+                if (isVisible(args.failureSelector)) {{
+                    const el = document.querySelector(args.failureSelector);
+                    return {{ ok: false, error: (el?.innerText || '').trim() || 'failure_selector' }};
+                }}
+                if (args.loginMarker && !window.location.href.includes(args.loginMarker))
+                    return {{ ok: true, reason: 'redirected' }};
+                for (const sel of args.errorSelectors) {{
+                    const el = document.querySelector(sel);
+                    if (el && el.innerText && el.innerText.trim())
+                        return {{ ok: false, error: el.innerText.trim() }};
+                }}
                 const body = document.body ? document.body.innerText : '';
-                const match = body.match(/(?:User Name and password does not match|Invalid Captcha|Please check your user name|login failed)[^\\n.]*/i);
-                return match ? match[0] : null;
-            }""")
-            if err_text:
-                self.logger.warning("Login unsuccessful: %s", err_text)
-            else:
-                self.logger.warning("Still on login page after submit.")
-            login_succeeded = False
+                const lower = body.toLowerCase();
+                for (const marker of args.errorMarkers) {{
+                    if (lower.includes(marker)) {{
+                        const line = body.split('\\n').find(
+                            l => l.toLowerCase().includes(marker)
+                        ) || marker;
+                        return {{ ok: false, error: line.trim() }};
+                    }}
+                }}
+                if (!args.loginMarker && window.location.href !== args.startingUrl)
+                    return {{ ok: true, reason: 'url_changed' }};
+                return {{ ok: false, error: null }};
+            }}""",
+            js_args,
+        )
+
+        login_succeeded = bool(outcome_eval and outcome_eval.get("ok"))
+        if not login_succeeded:
+            err_text = outcome_eval.get("error") if isinstance(outcome_eval, dict) else None
+            self.logger.warning(
+                "Login unsuccessful: %s", err_text or "still on login page after submit."
+            )
 
         outcome = "success" if login_succeeded else "failure"
         screenshot_path = self.capture_screenshot(outcome)
@@ -542,15 +630,8 @@ class LoginPage:
         )
         return login_succeeded
 
-    # ------------------------------------------------------------------
-    # Login flow
-    # ------------------------------------------------------------------
-
     def login(self, max_attempts: int | None = None) -> bool:
-        """Run the login flow for the requested number of attempts.
-
-        When max_attempts is omitted, use Settings.max_attempts.
-        """
+        """Run the login flow for the configured number of attempts."""
         if max_attempts is None:
             max_attempts = getattr(self.settings, "max_attempts", 1)
         try:
@@ -558,18 +639,20 @@ class LoginPage:
                 return True
             for attempt in range(1, max_attempts + 1):
                 self.logger.info("Login attempt %d of %d", attempt, max_attempts)
-                # Fresh page navigation for every attempt to reset session/tokens/CAPTCHA
                 self.open()
                 self.enter_credentials()
-                self.handle_captcha()         # ← OCR-first, manual fallback
+                self.handle_captcha()
                 self.ensure_credentials()
                 if self.submit_and_check():
                     self._save_session()
                     return True
-                # If still on login page and we have attempts left, retry.
-                if "IMDLogin" in self.page.url and attempt < max_attempts:
+                still_on_login = (
+                    self._login_path_marker in self.page.url
+                    if self._login_path_marker
+                    else self.page.locator(self.settings.username_selector).first.is_visible()
+                )
+                if still_on_login and attempt < max_attempts:
                     self.logger.warning("Retrying with a fresh login page and CAPTCHA.")
-                    self.page.wait_for_timeout(1000)
                 else:
                     break
             return False
@@ -578,53 +661,59 @@ class LoginPage:
             self.capture_screenshot("failure")
             raise
 
-    # ------------------------------------------------------------------
-    # Session persistence
-    # ------------------------------------------------------------------
-
     def _session_owner(self) -> str:
         """Identify the site and account a saved session belongs to, without storing either."""
         raw = f"{self.settings.base_url}\n{self.settings.username}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     def _save_session(self) -> None:
-        """Save the logged-in cookies so later runs can skip the login form."""
+        """Save the logged-in cookies in a per-account session file."""
+        session_file = self._session_file()
         try:
-            SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "owner": self._session_owner(),
-                "cookies": self.page.context.cookies(),
-            }
-            SESSION_FILE.write_text(json.dumps(payload), encoding="utf-8")
-            self.logger.info("Saved login session for reuse.")
+            with _SESSION_WRITE_LOCK:
+                session_file.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "owner": self._session_owner(),
+                    "cookies": self.page.context.cookies(),
+                }
+                session_file.write_text(json.dumps(payload), encoding="utf-8")
+                try:
+                    os.chmod(session_file, 0o600)
+                except OSError:
+                    pass
+            self.logger.info("Saved login session for reuse (%s).", session_file.name)
         except Exception:
             self.logger.exception("Could not save the login session; next run will log in again.")
 
     def _restore_session(self) -> bool:
-        """Return True if a saved session is still logged in, so no CAPTCHA is needed."""
-        if not SESSION_FILE.exists():
+        """Return True if a saved session is still active."""
+        session_file = self._session_file()
+        if not session_file.exists():
             return False
         try:
-            payload = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+            payload = json.loads(session_file.read_text(encoding="utf-8"))
             if payload.get("owner") != self._session_owner() or not payload.get("cookies"):
                 return False
             self.page.context.add_cookies(payload["cookies"])
 
-            # A protected page shows whether the session is alive: an expired one
-            # is sent back to the login form.
+            # Prefer session_check_url → vehicle_details_url → base_url (all from settings).
             check_url = (
-                os.getenv("SESSION_CHECK_URL")
-                or os.getenv("VEHICLE_DETAILS_URL")
+                getattr(self.settings, "session_check_url", "")
+                or getattr(self.settings, "vehicle_details_url", "")
                 or self.settings.base_url
             )
-            timeout = getattr(self.settings, "navigation_timeout_ms", 60000)
             try:
-                self.page.goto(check_url, wait_until="domcontentloaded", timeout=timeout)
+                self.page.goto(check_url, wait_until="domcontentloaded", timeout=self._nav_timeout_ms)
             except PlaywrightTimeoutError:
-                self.page.goto(check_url, wait_until="commit", timeout=timeout)
-            self.page.wait_for_timeout(1000)
+                self.page.goto(check_url, wait_until="commit", timeout=self._nav_timeout_ms)
+
+            try:
+                self.page.wait_for_load_state("load", timeout=min(self._nav_timeout_ms, 3000))
+            except PlaywrightTimeoutError:
+                pass
+
             on_login_form = (
-                "IMDLogin" in self.page.url
+                (self._login_path_marker and self._login_path_marker in self.page.url)
                 or self.page.locator(self.settings.username_selector).first.is_visible()
             )
             if not on_login_form:
@@ -634,29 +723,22 @@ class LoginPage:
         except Exception:
             self.logger.exception("Could not reuse the saved login session; logging in again.")
 
-        # Stale cookies must not leak into the fresh login attempt.
         try:
             self.page.context.clear_cookies()
-            SESSION_FILE.unlink(missing_ok=True)
+            session_file.unlink(missing_ok=True)
         except Exception:
             pass
         return False
 
-    # ------------------------------------------------------------------
-    # Screenshots
-    # ------------------------------------------------------------------
-
     def capture_screenshot(self, outcome: str) -> Path | None:
         """Save a full-page screenshot for this login outcome, if possible."""
-        self.screenshots_directory.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
-        screenshot_path = self.screenshots_directory / f"login-{outcome}-{timestamp}.png"
-        try:
-            self.page.screenshot(path=str(screenshot_path), full_page=True, timeout=5000)
-        except Exception:
-            try:
-                self.page.screenshot(path=str(screenshot_path), full_page=False, timeout=3000)
-            except Exception:
-                self.logger.warning("Could not capture login screenshot (timed out).")
-                return None
-        return screenshot_path
+        return capture_screenshot(
+            self.page,
+            self.screenshots_directory,
+            f"login-{outcome}",
+            self.logger,
+            full_page=True,
+            timeout_ms=5000,
+            fallback_viewport=True,
+            log_success=False,
+        )

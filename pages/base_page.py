@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import logging
-import time
-from datetime import datetime
 from pathlib import Path
 
-from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from config.settings import PROJECT_ROOT, Settings
-from utils.retry import is_transient_network_error
+from utils.artifacts import capture_screenshot
+from utils.retry import is_transient_network_error, wait_before_retry
 
 
 class PageLoadError(RuntimeError):
@@ -25,7 +24,9 @@ class BasePage:
         self.page = page
         self.settings = settings
         self.logger = logger
-        self.screenshots_directory = PROJECT_ROOT / "screenshots"
+        self.screenshots_directory = (
+            getattr(settings, "screenshots_dir", None) or (PROJECT_ROOT / "screenshots")
+        )
 
     def navigate(self, url: str) -> None:
         """Load a URL through the `load` event, retrying only safe transient errors."""
@@ -120,38 +121,22 @@ class BasePage:
 
     def capture_screenshot(self, label: str) -> Path | None:
         """Capture a page screenshot when possible; log failures without hiding them."""
-        timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
-        screenshot_path = self.screenshots_directory / f"{label}-{timestamp}.png"
-        try:
-            self.screenshots_directory.mkdir(parents=True, exist_ok=True)
-            self.page.screenshot(path=str(screenshot_path), full_page=True)
-        except Exception:
-            self.logger.exception(
-                "Screenshot capture failed | operation=capture_screenshot | "
-                "url=%s | file=%s",
-                self.page.url,
-                screenshot_path.name,
-            )
-            return None
-        self.logger.info(
-            "Screenshot captured | operation=capture_screenshot | url=%s | file=%s",
-            self.page.url,
-            screenshot_path.name,
+        return capture_screenshot(
+            self.page,
+            self.screenshots_directory,
+            label,
+            self.logger,
+            full_page=True,
+            timeout_ms=None,
         )
-        return screenshot_path
 
     def _wait_before_retry(self, attempt: int, url: str, error: Exception) -> None:
-        delay = min(
-            self.settings.retry_backoff_seconds * (2 ** (attempt - 1)), 30
+        wait_before_retry(
+            self.logger,
+            operation="navigate",
+            url=url,
+            attempt=attempt,
+            max_attempts=self.settings.max_attempts,
+            backoff_seconds=self.settings.retry_backoff_seconds,
+            error=error,
         )
-        self.logger.warning(
-            "Retrying temporary navigation failure | operation=navigate | "
-            "url=%s | next_attempt=%d/%d | delay_seconds=%.2f | error=%s",
-            url,
-            attempt + 1,
-            self.settings.max_attempts,
-            delay,
-            error,
-        )
-        if delay:
-            time.sleep(delay)

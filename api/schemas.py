@@ -3,27 +3,25 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
 
 
 class ScrapeRequest(BaseModel):
-    """Credentials for a scraper job; other settings come from .env."""
+    """Optional job overrides; automation inputs and credentials come from the DB."""
 
     model_config = ConfigDict(
         extra="forbid",
-        json_schema_extra={
-            "example": {
-                "username": "your-authorized-username",
-                "password": "your-authorized-password",
-            }
-        },
+        json_schema_extra={"example": {}},
     )
 
-    username: str = Field(min_length=1, max_length=256)
-    password: SecretStr = Field(min_length=1)
+    quote_id: int | None = Field(default=None, ge=1)
+    config_id: int | None = Field(default=None, ge=1)
+    scrape_type: Literal["full"] = "full"
+    username: str | None = Field(default=None, min_length=1, max_length=256)
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=512)
 
 
 class HealthResponse(BaseModel):
@@ -50,13 +48,24 @@ class ScrapeStatusResponse(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """Credentials and URL for a visible, manual-CAPTCHA login task."""
+    """Credentials for login + full DB-driven automation; other data comes from DB."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "username": "your-authorized-username",
+                "password": "your-authorized-password",
+            }
+        },
+    )
 
-    website_url: AnyHttpUrl
-    username: str = Field(min_length=1, max_length=256)
-    password: SecretStr
+    username: str | None = Field(default=None, min_length=1, max_length=256)
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=512)
+    website_url: AnyHttpUrl | None = None
+    quote_id: int | None = Field(default=None, ge=1)
+    config_id: int | None = Field(default=None, ge=1)
+    run_full_automation: bool = True
 
 
 class LoginAccepted(BaseModel):
@@ -66,17 +75,6 @@ class LoginAccepted(BaseModel):
     ]
     deduplicated: bool = False
     message: str | None = None
-
-
-class LoginResponse(BaseModel):
-    """Final synchronous result returned by POST /login (200 OK)."""
-
-    task_id: UUID
-    status: Literal["completed", "failed"]
-    deduplicated: bool = False
-    message: str | None = None
-    login_succeeded: bool | None = None
-    error: str | None = Field(default=None, max_length=1000)
 
 
 class LoginContinueResponse(BaseModel):
@@ -95,70 +93,21 @@ class LoginStatusResponse(BaseModel):
     updated_at: datetime
     message: str | None = None
     login_succeeded: bool | None = None
+    result_summary: str | None = None
     error: str | None = Field(default=None, max_length=1000)
-
-
-class CoverRequest(BaseModel):
-    nil_depreciation: bool
-    pa_to_owner_driver: bool
-
-
-class CustomerRequest(BaseModel):
-    first_name: str | None = None
-    middle_name: str | None = None
-    last_name: str | None = None
-    dob: str | None = None
-    pan: str | None = None
-    gender: str | None = None
-    occupation: str | None = None
-    marital_status: str | None = None
-    mobile: str | None = None
-    email: str | None = None
-    aadhar: str | None = None
-    nationality: str | None = None
-    registered_under_gst: str | None = None
-    related_party: str | None = None
-
-
-class AddressRequest(BaseModel):
-    flat: str | None = None
-    building: str | None = None
-    street: str | None = None
-    landmark: str | None = None
-    pincode: str | None = None
-    state: str | None = None
-    city: str | None = None
-    mobile: str | None = None
-    email: str | None = None
-    same_as_comm: bool
-
-
-class VehicleRequest(BaseModel):
-    registration_number: str | None = None
-    rto_location: str | None = None
-    make_model_variant: str | None = None
-    manufacturing_year: str | None = None
-    manufacturing_month: str | None = None
-    purchase_date: str | None = None
-    policy_start_date: str | None = None
-    fuel_type: str | None = None
-    business_type: str | None = None
-    customer_type: str | None = None
-    ncb: str | None = None
-    discount: int | None = None
-    is_new_vehicle: bool | None = None
 
 
 class ScrapeInputCreate(BaseModel):
     """All fields for creating a new scrape session (flat format).
 
     Internally the server distributes these fields across 6 normalized tables:
-    scrape_session, vehicle_input, cover_input, customer_input, nominee_input, address_input.
+    insurance_quote, vehicle_details, cover_details, customer_details, nominee_details, address_details.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     # Vehicle
+    automation_config_id: int | None = Field(default=None, ge=1)
     registration_number: str
     rto_location: str
     make_model_variant: str
@@ -175,6 +124,8 @@ class ScrapeInputCreate(BaseModel):
     policy_start_date: str
     engine_number: str | None = None
     chassis_number: str | None = None
+    seating_capacity: str | None = None
+    vehicle_segment: str | None = None
 
     # OD covers
     cover_basic_od: bool
@@ -215,6 +166,7 @@ class ScrapeInputCreate(BaseModel):
     cover_key_protect: bool
     cover_daily_allowance_7days: bool
     cover_emi_protection: bool
+    cover_helmet_cover: bool = False
     cover_is_side_car: bool
 
     # Customer
@@ -250,6 +202,13 @@ class ScrapeInputCreate(BaseModel):
     addr_mobile: str | None = None
     addr_email: str | None = None
     addr_perm_same_as_comm: bool
+    perm_flat: str | None = None
+    perm_building: str | None = None
+    perm_street: str | None = None
+    perm_landmark: str | None = None
+    perm_pincode: str | None = None
+    perm_state: str | None = None
+    perm_city: str | None = None
 
     # Flow flags
     continue_to_buy: bool
@@ -290,8 +249,10 @@ class ScrapeInputResponse(BaseModel):
 # Nested (normalized) schemas — one sub-model per DB table
 # ---------------------------------------------------------------------------
 
+
 class VehicleInputCreate(BaseModel):
-    """Vehicle Details form section → vehicle_input table."""
+    """Vehicle Details form section → vehicle_details table."""
+
     registration_number: str
     rto_location: str
     make_model_variant: str
@@ -311,7 +272,8 @@ class VehicleInputCreate(BaseModel):
 
 
 class CoverInputCreate(BaseModel):
-    """Cover Details form section → cover_input table."""
+    """Cover Details form section → cover_details table."""
+
     # OD Package
     cover_basic_od: bool
     cover_non_electrical_accessories: bool
@@ -349,11 +311,13 @@ class CoverInputCreate(BaseModel):
     cover_key_protect: bool
     cover_daily_allowance_7days: bool
     cover_emi_protection: bool
+    cover_helmet_cover: bool = False
     cover_is_side_car: bool
 
 
 class NomineeInputCreate(BaseModel):
-    """Nominee sub-section → nominee_input table (child of customer_input)."""
+    """Nominee sub-section → nominee_details table."""
+
     nominee_name: str | None = None
     nominee_dob: str | None = None
     nominee_relation: str | None = None
@@ -361,7 +325,8 @@ class NomineeInputCreate(BaseModel):
 
 
 class CustomerInputCreate(BaseModel):
-    """Customer Details form section → customer_input table."""
+    """Customer Details form section → customer_details table."""
+
     cust_first_name: str | None = None
     cust_middle_name: str | None = None
     cust_last_name: str | None = None
@@ -380,8 +345,8 @@ class CustomerInputCreate(BaseModel):
 
 
 class AddressInputCreate(BaseModel):
-    """Communication + Permanent Address sections → address_input table."""
-    # Communication address
+    """Communication + Permanent Address sections → address_details table."""
+
     addr_flat: str | None = None
     addr_building: str | None = None
     addr_street: str | None = None
@@ -391,7 +356,6 @@ class AddressInputCreate(BaseModel):
     addr_city: str | None = None
     addr_mobile: str | None = None
     addr_email: str | None = None
-    # Permanent address
     addr_perm_same_as_comm: bool
     perm_flat: str | None = None
     perm_building: str | None = None
@@ -403,7 +367,9 @@ class AddressInputCreate(BaseModel):
 
 
 class SessionFlowCreate(BaseModel):
-    """Proposal flow control flags → scrape_session table."""
+    """Proposal flow control flags → insurance_quote table."""
+
+    automation_config_id: int | None = Field(default=None, ge=1)
     continue_to_buy: bool
     validate_customer: bool
     upload_document: bool
@@ -417,11 +383,100 @@ class SessionFlowCreate(BaseModel):
     notes: str | None = None
 
 
+class AutomationConfigCreate(BaseModel):
+    """Portal URL, credentials, selectors, and runtime settings stored in DB."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile_name: str = Field(default="default", min_length=1, max_length=128)
+    website_url: AnyHttpUrl
+    username: str = Field(min_length=1, max_length=256)
+    password: SecretStr = Field(min_length=1, max_length=512)
+    allowed_hosts: str | None = None
+    scraper_callable: str | None = None
+    vehicle_details_url: str | None = None
+    session_check_url: str | None = None
+    login_path_marker: str | None = None
+    username_selector: str | None = None
+    password_selector: str | None = None
+    login_button_selector: str | None = None
+    success_selector: str | None = None
+    failure_selector: str | None = None
+    captcha_selector: str | None = None
+    browser: Literal["chromium", "firefox", "webkit"] | None = None
+    headless: bool | None = None
+    timeout_ms: int | None = Field(default=None, ge=1)
+    navigation_timeout_ms: int | None = Field(default=None, ge=1)
+    download_timeout_ms: int | None = Field(default=None, ge=1)
+    max_attempts: int | None = Field(default=None, ge=1, le=3)
+    retry_backoff_seconds: float | None = Field(default=None, ge=0.0, le=30.0)
+    max_captcha_attempts: int | None = Field(default=None, ge=1, le=20)
+    allow_manual_captcha_fallback: bool | None = None
+    login_max_attempts: int | None = Field(default=None, ge=1, le=10)
+    captcha_wait_timeout_ms: int | None = Field(default=None, ge=1000)
+    login_keep_open_ms: int | None = Field(default=None, ge=0)
+    keep_browser_open_seconds: int | None = Field(default=None, ge=0)
+    poll_interval_ms: int | None = Field(default=None, ge=50, le=5000)
+    ui_settle_ms: int | None = Field(default=None, ge=0, le=5000)
+    expected_login_success: bool | None = None
+    debug_discover_inputs: bool | None = None
+    debug_dump_proposal_fields: bool | None = None
+    debug_save_captcha_image: bool | None = None
+    portal_config: dict[str, Any] = Field(default_factory=dict)
+    is_active: bool = True
+    notes: str | None = None
+
+
+class AutomationConfigResponse(BaseModel):
+    """Sanitized view of an automation_config DB row (password is never returned)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    profile_name: str
+    website_url: str
+    username: str
+    has_password: bool
+    allowed_hosts: str | None = None
+    scraper_callable: str | None = None
+    vehicle_details_url: str | None = None
+    session_check_url: str | None = None
+    login_path_marker: str | None = None
+    username_selector: str | None = None
+    password_selector: str | None = None
+    login_button_selector: str | None = None
+    success_selector: str | None = None
+    failure_selector: str | None = None
+    captcha_selector: str | None = None
+    browser: str | None = None
+    headless: bool | None = None
+    timeout_ms: int | None = None
+    navigation_timeout_ms: int | None = None
+    download_timeout_ms: int | None = None
+    max_attempts: int | None = None
+    retry_backoff_seconds: float | None = None
+    max_captcha_attempts: int | None = None
+    allow_manual_captcha_fallback: bool | None = None
+    login_max_attempts: int | None = None
+    captcha_wait_timeout_ms: int | None = None
+    login_keep_open_ms: int | None = None
+    keep_browser_open_seconds: int | None = None
+    poll_interval_ms: int | None = None
+    ui_settle_ms: int | None = None
+    expected_login_success: bool | None = None
+    debug_discover_inputs: bool | None = None
+    debug_dump_proposal_fields: bool | None = None
+    debug_save_captcha_image: bool | None = None
+    portal_config: dict[str, Any] = Field(default_factory=dict)
+    is_active: bool
+    notes: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
 class ScrapeSessionCreate(BaseModel):
-    """
-    Structured (nested) alternative to ScrapeInputCreate.
-    POST to /api/scrape-session to create a fully normalized session.
-    """
+    """Structured (nested) alternative to ScrapeInputCreate."""
+
     vehicle: VehicleInputCreate
     covers: CoverInputCreate
     customer: CustomerInputCreate
@@ -433,10 +488,8 @@ class ScrapeSessionCreate(BaseModel):
         flat: dict = {}
         flat.update(self.vehicle.model_dump())
         flat.update(self.covers.model_dump())
-        # Customer (keep cust_ prefix keys)
         cust = self.customer.model_dump(exclude={"nominee"})
         flat.update(cust)
-        # Nominee (merge from nested)
         flat.update(self.customer.nominee.model_dump())
         flat.update(self.address.model_dump())
         flat.update(self.flow.model_dump())

@@ -9,122 +9,84 @@ Saves scraped CoverageDetails across the 7 normalized relational tables:
   5. nominee_details   - Nominee Details section (FK: quote_id, customer_id)
   6. address_details   - Communication & Permanent Address (FK: quote_id)
   7. premium_details   - Scraped Premium Summary (FK: quote_id)
-
-Also updates the legacy `vehicle_coverage` table for backward compatibility.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
-from contextlib import contextmanager
-from typing import Generator
 
-import psycopg2
-import psycopg2.extras
-from psycopg2.extensions import connection as PgConnection
-
+from db.connection import get_connection, json_param
+from db.cover_registry import cover_map_for_category
 from pages.vehicle_details_page import CoverageDetails
 
 logger = logging.getLogger("scrape_api")
-TABLE_NAME = "vehicle_coverage"
-
-
-def _pg_config() -> dict:
-    return {
-        "host":     os.getenv("PG_HOST",     "localhost"),
-        "port":     int(os.getenv("PG_PORT", "5432")),
-        "dbname":   os.getenv("PG_DB",       "insurance"),
-        "user":     os.getenv("PG_USER",     "postgres"),
-        "password": os.getenv("PG_PASSWORD", ""),
-    }
-
-
-@contextmanager
-def _get_conn() -> Generator[PgConnection, None, None]:
-    cfg = _pg_config()
-    conn = psycopg2.connect(**cfg)
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+_SCHEMA_VERIFIED = False
 
 
 def ensure_table() -> None:
-    """Auto-create all relational tables and migrate schema. Called on every startup."""
+    """Verify the normalized schema exists; run setup only if missing."""
+    global _SCHEMA_VERIFIED
+    if _SCHEMA_VERIFIED:
+        return
+    try:
+        with get_connection(readonly=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT to_regclass('public.insurance_quote'), "
+                    "to_regclass('public.automation_config'), "
+                    "EXISTS ("
+                    "  SELECT 1 FROM information_schema.columns "
+                    "  WHERE table_schema='public' AND table_name='cover_details' "
+                    "  AND column_name='helmet_cover'"
+                    ");"
+                )
+                row = cur.fetchone()
+                if row and row[0] is not None and row[1] is not None and bool(row[2]):
+                    _SCHEMA_VERIFIED = True
+                    return
+    except Exception:
+        pass
+
     from db.init_db import setup_database
+
     setup_database()
+    _SCHEMA_VERIFIED = True
     logger.info("[OK] Normalized database schema is ready.")
 
 
 # ---------------------------------------------------------------------------
-# Cover Flag Parsing Helpers
+# Cover flag parsing
 # ---------------------------------------------------------------------------
-def _parse_cover_flags(json_str: str | None, name_map: dict) -> dict:
-    result = {}
+
+def _parse_cover_flags(json_str: str | list | None, name_map: dict) -> dict:
+    """Map scraped cover items to column names using a precomputed keyword lookup."""
     if not json_str:
-        return result
+        return {}
     try:
         items = json.loads(json_str) if isinstance(json_str, str) else json_str
     except Exception:
-        return result
+        return {}
+
+    # Build a lowercase-keyword → column-name lookup once per call.
+    keyword_to_col = {src.lower(): col for src, col in name_map.items()}
+
+    result: dict = {}
     for item in items:
-        name = (item.get("name") or "").strip()
+        name = (item.get("name") or "").strip().lower()
         checked = item.get("checked")
         if not isinstance(checked, bool):
             continue
-        for src_name, col_name in name_map.items():
-            if src_name.lower() in name.lower():
+        for keyword, col_name in keyword_to_col.items():
+            if keyword in name:
                 result[col_name] = checked
                 break
     return result
 
 
-_OD_COVER_MAP = {
-    "Basic OD":                       "basic_od",
-    "Non Electrical":                 "non_electrical_accessories",
-    "Electrical Acc":                 "electrical_accessories",
-    "Geo Extension":                  "geo_extension",
-    "Driving Tut":                    "driving_tuition",
-    "Fibre Glass":                    "fibre_glass_tank",
-    "Voluntary Deductible":           "voluntary_deductible",
-    "Anti-Theft":                     "anti_theft_device",
-    "Specially Designed":             "specially_designed",
-    "Automobile Association":         "automobile_association",
-}
-
-_LIABILITY_COVER_MAP = {
-    "TPPD":                           "tppd",
-    "Basic Liability":                "basic_liability",
-    "PA to Owner":                    "pa_to_owner_driver",
-    "PA to Named Passenger":          "pa_to_named_passenger",
-    "PA to Unnamed Passenger":        "pa_to_unnamed_passenger",
-    "PA to Paid Driver":              "pa_to_paid_driver",
-    "Liability to Paid Driver":       "liability_to_paid_driver",
-    "Liability to Employees":         "liability_to_employees",
-}
-
-_ADDON_COVER_MAP = {
-    "Nil Depreciation":               "nil_depreciation",
-    "Electric Motor Protect":         "electric_motor_protect",
-    "Battery Protection":             "ev_battery_protection",
-    "Charger Cover":                  "ev_charger_cover",
-    "Hospi Cash (30":                 "hospi_cash_30",
-    "Hospi Cash (15":                 "hospi_cash_15",
-    "Emergency Medical":              "emergency_medical",
-    "Assistance Cover (Two Wheeler Shield)": "assistance_cover_tw_shield",
-    "Assistance Cover - Two Wheeler Shield": "assistance_cover_tw",
-    "24/7 RSA":                       "assistance_cover_24x7",
-    "Key Protect":                    "key_protect",
-    "Daily Allowance":                "daily_allowance_7days",
-    "EMI Protection":                 "emi_protection",
-    "Side Car":                       "is_side_car",
-}
+_OD_COVER_MAP = cover_map_for_category("od")
+_LIABILITY_COVER_MAP = cover_map_for_category("liability")
+_ADDON_COVER_MAP = cover_map_for_category("addon")
 
 
 def _extract_tppd_cpa(record: CoverageDetails) -> tuple[str | None, str | None]:
@@ -151,7 +113,6 @@ def _extract_tppd_cpa(record: CoverageDetails) -> tuple[str | None, str | None]:
 def save_coverage(
     record: CoverageDetails,
     scrape_input_id: int | None = None,
-    session_id: int | None = None,
     vehicle=None,
     customer=None,
     address=None,
@@ -166,8 +127,7 @@ def save_coverage(
       6. address_details   (FK: quote_id)
       7. premium_details   (FK: quote_id)
 
-    Also updates legacy vehicle_coverage for backward compatibility.
-    Returns the generated insurance_quote.id.
+    Returns the updated insurance_quote.id.
     """
     if scrape_input_id is None:
         raise ValueError("A database scrape-input ID is required to save coverage.")
@@ -187,7 +147,7 @@ def save_coverage(
     if not reg_number or not pol_start:
         raise ValueError("Registration number and policy start date are required in the DB row.")
 
-    with _get_conn() as conn:
+    with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id FROM insurance_quote WHERE id = %s;",
@@ -274,11 +234,11 @@ def save_coverage(
                     electric_motor_protect, ev_battery_protection, ev_charger_cover,
                     hospi_cash_30, hospi_cash_15, emergency_medical,
                     assistance_cover_tw_shield, assistance_cover_tw, assistance_cover_24x7,
-                    key_protect, daily_allowance_7days, emi_protection, is_side_car
+                    key_protect, daily_allowance_7days, emi_protection, helmet_cover, is_side_car
                 ) VALUES (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (quote_id) DO UPDATE SET
                     basic_od = COALESCE(EXCLUDED.basic_od, cover_details.basic_od),
@@ -314,6 +274,7 @@ def save_coverage(
                     key_protect = COALESCE(EXCLUDED.key_protect, cover_details.key_protect),
                     daily_allowance_7days = COALESCE(EXCLUDED.daily_allowance_7days, cover_details.daily_allowance_7days),
                     emi_protection = COALESCE(EXCLUDED.emi_protection, cover_details.emi_protection),
+                    helmet_cover = COALESCE(EXCLUDED.helmet_cover, cover_details.helmet_cover),
                     is_side_car = COALESCE(EXCLUDED.is_side_car, cover_details.is_side_car);
             """, (
                 quote_id,
@@ -350,6 +311,7 @@ def save_coverage(
                 add_flags.get("key_protect"),
                 add_flags.get("daily_allowance_7days"),
                 add_flags.get("emi_protection"),
+                add_flags.get("helmet_cover"),
                 add_flags.get("is_side_car"),
             ))
 
@@ -474,7 +436,7 @@ def save_coverage(
                 record.gst,
                 record.net_premium,
                 record.total_premium,
-                psycopg2.extras.Json(record.extra_fields) if record.extra_fields else psycopg2.extras.Json({}),
+                json_param(record.extra_fields),
             ))
 
     logger.info(

@@ -26,17 +26,9 @@ Usage:
 from __future__ import annotations
 
 import logging
-import os
 import sys
-from pathlib import Path
 
-from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-
-import psycopg2
-import psycopg2.extras
-from psycopg2 import sql as pg_sql
+from db.connection import OperationalError, connect_direct, get_pg_config, pg_sql
 
 # ---------------------------------------------------------------------------
 logging.basicConfig(
@@ -46,11 +38,56 @@ logging.basicConfig(
 )
 log = logging.getLogger("db.init")
 
-DB_HOST     = os.getenv("PG_HOST",     "localhost")
-DB_PORT     = os.getenv("PG_PORT",     "5432")
-DB_NAME     = os.getenv("PG_DB",       "insurance")
-DB_USER     = os.getenv("PG_USER",     "postgres")
-DB_PASSWORD = os.getenv("PG_PASSWORD", "")
+# ---------------------------------------------------------------------------
+# 0. Automation Portal & Runtime Configuration Table: automation_config
+# ---------------------------------------------------------------------------
+CREATE_AUTOMATION_CONFIG_SQL = """
+CREATE TABLE IF NOT EXISTS automation_config (
+    id                              SERIAL          PRIMARY KEY,
+    profile_name                    TEXT            NOT NULL UNIQUE,
+    website_url                     TEXT            NOT NULL,
+    username                        TEXT            NOT NULL,
+    password                        TEXT            NOT NULL,
+    allowed_hosts                   TEXT,
+    scraper_callable                TEXT,
+    vehicle_details_url             TEXT,
+    session_check_url               TEXT,
+    login_path_marker               TEXT,
+    username_selector               TEXT,
+    password_selector               TEXT,
+    login_button_selector           TEXT,
+    success_selector                TEXT,
+    failure_selector                TEXT,
+    captcha_selector                TEXT,
+    browser                         TEXT,
+    headless                        BOOLEAN,
+    timeout_ms                      INTEGER,
+    navigation_timeout_ms           INTEGER,
+    download_timeout_ms             INTEGER,
+    max_attempts                    INTEGER,
+    retry_backoff_seconds           DOUBLE PRECISION,
+    max_captcha_attempts            INTEGER,
+    allow_manual_captcha_fallback   BOOLEAN,
+    login_max_attempts              INTEGER,
+    captcha_wait_timeout_ms         INTEGER,
+    login_keep_open_ms              INTEGER,
+    keep_browser_open_seconds       INTEGER,
+    poll_interval_ms                INTEGER,
+    ui_settle_ms                    INTEGER,
+    expected_login_success          BOOLEAN,
+    debug_discover_inputs           BOOLEAN,
+    debug_dump_proposal_fields      BOOLEAN,
+    debug_save_captcha_image        BOOLEAN,
+    portal_config                   JSONB           DEFAULT '{}',
+    is_active                       BOOLEAN         NOT NULL DEFAULT TRUE,
+    notes                           TEXT,
+    created_at                      TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
+    updated_at                      TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_config_active
+    ON automation_config (is_active, updated_at DESC);
+"""
 
 # ---------------------------------------------------------------------------
 # 1. Master Table: insurance_quote
@@ -58,6 +95,7 @@ DB_PASSWORD = os.getenv("PG_PASSWORD", "")
 CREATE_INSURANCE_QUOTE_SQL = """
 CREATE TABLE IF NOT EXISTS insurance_quote (
     id                      SERIAL          PRIMARY KEY,
+    automation_config_id    INTEGER         REFERENCES automation_config(id) ON DELETE SET NULL,
     registration_number     TEXT            NOT NULL,
     policy_start_date       TEXT,
     purchase_date           TEXT,
@@ -171,6 +209,7 @@ CREATE TABLE IF NOT EXISTS cover_details (
     key_protect                         BOOLEAN,
     daily_allowance_7days               BOOLEAN,
     emi_protection                      BOOLEAN,
+    helmet_cover                        BOOLEAN,
     is_side_car                         BOOLEAN,
 
     created_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -301,6 +340,7 @@ CREATE OR REPLACE VIEW v_complete_insurance_quote AS
 SELECT
     q.id                            AS quote_id,
     q.id                            AS id,
+    q.automation_config_id,
     q.registration_number,
     q.policy_start_date,
     q.purchase_date,
@@ -383,6 +423,7 @@ SELECT
     c.key_protect                   AS cover_key_protect,
     c.daily_allowance_7days         AS cover_daily_allowance_7days,
     c.emi_protection                AS cover_emi_protection,
+    c.helmet_cover                  AS cover_helmet_cover,
     c.is_side_car                   AS cover_is_side_car,
 
     -- Scraped booleans (aliases)
@@ -419,6 +460,7 @@ SELECT
     c.key_protect                   AS scraped_key_protect,
     c.daily_allowance_7days         AS scraped_daily_allowance_7days,
     c.emi_protection                AS scraped_emi_protection,
+    c.helmet_cover                  AS scraped_helmet_cover,
     c.is_side_car                   AS scraped_is_side_car,
 
     -- Customer section
@@ -488,37 +530,35 @@ SELECT * FROM v_complete_insurance_quote;
 """
 
 
-def _connect(dbname: str = None) -> psycopg2.extensions.connection:
-    return psycopg2.connect(
-        host=DB_HOST, port=int(DB_PORT),
-        dbname=dbname or DB_NAME,
-        user=DB_USER, password=DB_PASSWORD,
-    )
-
-
 def create_database() -> None:
-    log.info("Connecting to PostgreSQL server at %s:%s ...", DB_HOST, DB_PORT)
+    cfg = get_pg_config()
+    db_name = cfg["dbname"]
+    log.info("Connecting to PostgreSQL server at %s:%s ...", cfg["host"], cfg["port"])
+    conn = None
+    cur = None
     try:
-        conn = _connect("postgres")
+        conn = connect_direct("postgres")
         conn.autocommit = True
         cur = conn.cursor()
-        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (DB_NAME,))
+        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (db_name,))
         if cur.fetchone():
-            log.info("Database '%s' already exists — skipping creation.", DB_NAME)
-            print(f"  [SKIP] Database '{DB_NAME}' already exists.")
+            log.info("Database '%s' already exists — skipping creation.", db_name)
         else:
-            cur.execute(pg_sql.SQL("CREATE DATABASE {}").format(pg_sql.Identifier(DB_NAME)))
-            log.info("Database '%s' created.", DB_NAME)
-            print(f"  [CREATED] Database '{DB_NAME}' created.")
-        cur.close(); conn.close()
-    except psycopg2.OperationalError as exc:
+            cur.execute(pg_sql.SQL("CREATE DATABASE {}").format(pg_sql.Identifier(db_name)))
+            log.info("Database '%s' created.", db_name)
+    except OperationalError as exc:
         log.error("Cannot connect to PostgreSQL: %s", exc)
-        sys.exit(1)
+        raise RuntimeError(f"Cannot connect to PostgreSQL: {exc}") from exc
+    finally:
+        if cur is not None:
+            cur.close()
+        if conn is not None:
+            conn.close()
 
 
 def cleanup_duplicate_tables(cur) -> None:
     """Drop all redundant duplicate and legacy tables."""
-    duplicate_tables = [
+    duplicate_tables = (
         "address_input",
         "cover_input",
         "customer_input",
@@ -527,41 +567,47 @@ def cleanup_duplicate_tables(cur) -> None:
         "scrape_session",
         "scrape_input",
         "vehicle_coverage",
-    ]
+    )
     log.info("Cleaning up duplicate tables: %s", duplicate_tables)
     for tbl in duplicate_tables:
         try:
-            cur.execute(f"DROP TABLE IF EXISTS {tbl} CASCADE;")
-        except Exception as e:
-            log.warning("Could not drop %s: %s", tbl, e)
-    print("  [CLEANUP] Dropped duplicate tables successfully.")
+            cur.execute(
+                pg_sql.SQL("DROP TABLE IF EXISTS {} CASCADE;").format(pg_sql.Identifier(tbl))
+            )
+        except Exception as exc:
+            log.warning("Could not drop %s: %s", tbl, exc)
 
 
 def create_tables() -> None:
-    log.info("Creating/verifying normalized schema in '%s' ...", DB_NAME)
-    conn = _connect()
+    cfg = get_pg_config()
+    db_name = cfg["dbname"]
+    log.info("Creating/verifying normalized schema in '%s' ...", db_name)
+    conn = connect_direct()
     cur = conn.cursor()
     try:
-        # 1. Ensure the 7 Canonical Relational Tables exist
+        # 1. Ensure the Canonical Relational Tables exist
         canonical_tables = [
-            (CREATE_INSURANCE_QUOTE_SQL,  "insurance_quote"),
-            (CREATE_VEHICLE_DETAILS_SQL,  "vehicle_details"),
-            (CREATE_COVER_DETAILS_SQL,    "cover_details"),
-            (CREATE_CUSTOMER_DETAILS_SQL, "customer_details"),
-            (CREATE_NOMINEE_DETAILS_SQL,  "nominee_details"),
-            (CREATE_ADDRESS_DETAILS_SQL,  "address_details"),
-            (CREATE_PREMIUM_DETAILS_SQL,  "premium_details"),
+            (CREATE_AUTOMATION_CONFIG_SQL, "automation_config"),
+            (CREATE_INSURANCE_QUOTE_SQL,   "insurance_quote"),
+            (CREATE_VEHICLE_DETAILS_SQL,   "vehicle_details"),
+            (CREATE_COVER_DETAILS_SQL,     "cover_details"),
+            (CREATE_CUSTOMER_DETAILS_SQL,  "customer_details"),
+            (CREATE_NOMINEE_DETAILS_SQL,   "nominee_details"),
+            (CREATE_ADDRESS_DETAILS_SQL,   "address_details"),
+            (CREATE_PREMIUM_DETAILS_SQL,   "premium_details"),
         ]
 
-        for sql, name in canonical_tables:
-            cur.execute(sql)
+        for sql_stmt, name in canonical_tables:
+            cur.execute(sql_stmt)
             conn.commit()
             log.info("Relational Table '%s' created / verified.", name)
 
         # Ensure all columns exist on insurance_quote in case table was created earlier
         cur.execute("""
+            ALTER TABLE insurance_quote ADD COLUMN IF NOT EXISTS automation_config_id INTEGER REFERENCES automation_config(id) ON DELETE SET NULL;
             ALTER TABLE vehicle_details ADD COLUMN IF NOT EXISTS idv TEXT;
             ALTER TABLE cover_details ADD COLUMN IF NOT EXISTS nil_depreciation_first_time BOOLEAN;
+            ALTER TABLE cover_details ADD COLUMN IF NOT EXISTS helmet_cover BOOLEAN;
             ALTER TABLE insurance_quote ADD COLUMN IF NOT EXISTS click_get_coverage_details BOOLEAN;
             ALTER TABLE insurance_quote ADD COLUMN IF NOT EXISTS click_calculate_premium BOOLEAN;
             ALTER TABLE insurance_quote ADD COLUMN IF NOT EXISTS continue_to_buy BOOLEAN;
@@ -623,6 +669,7 @@ def create_tables() -> None:
             ALTER TABLE cover_details ALTER COLUMN key_protect DROP DEFAULT;
             ALTER TABLE cover_details ALTER COLUMN daily_allowance_7days DROP DEFAULT;
             ALTER TABLE cover_details ALTER COLUMN emi_protection DROP DEFAULT;
+            ALTER TABLE cover_details ALTER COLUMN helmet_cover DROP DEFAULT;
             ALTER TABLE cover_details ALTER COLUMN is_side_car DROP DEFAULT;
 
             ALTER TABLE customer_details ALTER COLUMN gender DROP DEFAULT;
@@ -670,20 +717,19 @@ def create_tables() -> None:
             ORDER BY table_name;
         """)
         remaining = [r[0] for r in cur.fetchall()]
-        print(f"\n  Active Canonical Tables in DB ({len(remaining)}):")
-        for t in remaining:
-            print(f"    - {t}")
+        log.info("Active Canonical Tables in DB (%d): %s", len(remaining), ", ".join(remaining))
 
     except Exception as exc:
         conn.rollback()
         log.error("Schema creation failed: %s", exc)
-        sys.exit(1)
+        raise RuntimeError(f"Schema creation failed: {exc}") from exc
     finally:
-        cur.close(); conn.close()
+        cur.close()
+        conn.close()
 
 
 def setup_database() -> None:
-    """Called on startup. Safe to call multiple times."""
+    """Create DB and schema. Raises RuntimeError on failure."""
     create_database()
     create_tables()
 
@@ -692,5 +738,9 @@ if __name__ == "__main__":
     print("\n" + "=" * 70)
     print("  Insurance Scraper — Clean 7-Table Relational Schema Setup")
     print("=" * 70)
-    setup_database()
+    try:
+        setup_database()
+    except Exception as exc:
+        print(f"  [ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
     print("  [OK] Setup complete!")

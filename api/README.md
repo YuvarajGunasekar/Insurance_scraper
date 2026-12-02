@@ -1,9 +1,12 @@
 # Scraping Trigger API
 
 This API uses the existing authorized vehicle scraper when `SCRAPER_CALLABLE`
-is configured. The scrape target URL comes from `BASE_URL`; vehicle, cover,
-customer, and address values are read from the project `.env` by the scraper.
-Only the username and password are supplied in the `POST /api/scrape` body.
+is configured (in DB `automation_config` or `.env`). All automation data —
+target URL, portal credentials, selectors, browser/timing settings, vehicle,
+cover, customer, nominee, address, and workflow flags — is loaded dynamically
+from PostgreSQL (`automation_config` + `insurance_quote` tables). `POST /api/scrape`
+and `POST /api/login` work with an empty `{}` or omitted request body (with
+optional overrides supported when needed).
 
 For interactive sign-in, the API also provides a separate manual-CAPTCHA login
 workflow. It opens a visible browser, fills URL and credentials from the request,

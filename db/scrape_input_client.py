@@ -15,211 +15,92 @@ Public API:
 from __future__ import annotations
 
 import logging
-import os
-from contextlib import contextmanager
-from typing import Generator
 
-import psycopg2
-import psycopg2.extras
-from dotenv import load_dotenv
-from pathlib import Path
-
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+from db.connection import get_connection, get_dict_cursor
+from db.cover_registry import cover_boolean_fields, validate_workflow_rules
 
 logger = logging.getLogger("scrape_api")
 
-
-def _pg_config() -> dict:
-    return {
-        "host":     os.getenv("PG_HOST",     "localhost"),
-        "port":     int(os.getenv("PG_PORT", "5432")),
-        "dbname":   os.getenv("PG_DB",       "insurance"),
-        "user":     os.getenv("PG_USER",     "postgres"),
-        "password": os.getenv("PG_PASSWORD", ""),
-    }
-
-
-@contextmanager
-def _conn() -> Generator[psycopg2.extensions.connection, None, None]:
-    c = psycopg2.connect(**_pg_config())
-    try:
-        yield c
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
-    finally:
-        c.close()
-
+_COVER_BOOL_KEYS = tuple(
+    f"cover_{name}" for name in cover_boolean_fields() if name != "helmet_cover"
+)
 
 _REQUIRED_FIELDS = (
     "registration_number", "policy_start_date", "purchase_date",
     "rto_location", "make_model_variant", "manufacturing_year",
     "manufacturing_month", "fuel_type", "business_type", "customer_type",
     "is_new_vehicle", "idv", "ncb_eligibility", "discount_percent",
-    "cover_basic_od", "cover_non_electrical_accessories",
-    "cover_electrical_accessories", "cover_geo_extension",
-    "cover_driving_tuition", "cover_fibre_glass_tank",
-    "cover_voluntary_deductible", "cover_anti_theft_device",
-    "cover_specially_designed", "cover_automobile_association",
-    "cover_tppd", "cover_tppd_limit", "cover_basic_liability",
-    "cover_pa_to_owner_driver", "cover_cpa_tenure",
-    "cover_pa_to_named_passenger", "cover_pa_to_unnamed_passenger",
-    "cover_pa_to_paid_driver", "cover_liability_to_paid_driver",
-    "cover_liability_to_employees", "cover_nil_depreciation",
-    "cover_electric_motor_protect", "cover_ev_battery_protection",
-    "cover_ev_charger_cover", "cover_hospi_cash_30", "cover_hospi_cash_15",
-    "cover_emergency_medical", "cover_assistance_cover_tw_shield",
-    "cover_assistance_cover_tw", "cover_assistance_cover_24x7",
-    "cover_key_protect", "cover_daily_allowance_7days",
-    "cover_emi_protection", "cover_is_side_car",
+    "cover_tppd_limit", "cover_cpa_tenure",
     "addr_perm_same_as_comm", "continue_to_buy", "validate_customer",
     "upload_document", "save_proposal",
     "proceed_to_payment", "click_get_coverage_details",
     "click_calculate_premium", "is_active",
+    *_COVER_BOOL_KEYS,
 )
 
 _BOOLEAN_FIELDS = (
-    "is_new_vehicle", "cover_basic_od", "cover_non_electrical_accessories",
-    "cover_electrical_accessories", "cover_geo_extension",
-    "cover_driving_tuition", "cover_fibre_glass_tank",
-    "cover_voluntary_deductible", "cover_anti_theft_device",
-    "cover_specially_designed", "cover_automobile_association", "cover_tppd",
-    "cover_basic_liability", "cover_pa_to_owner_driver",
-    "cover_pa_to_named_passenger", "cover_pa_to_unnamed_passenger",
-    "cover_pa_to_paid_driver", "cover_liability_to_paid_driver",
-    "cover_liability_to_employees", "cover_nil_depreciation",
-    "cover_electric_motor_protect", "cover_ev_battery_protection",
-    "cover_ev_charger_cover", "cover_hospi_cash_30", "cover_hospi_cash_15",
-    "cover_emergency_medical", "cover_assistance_cover_tw_shield",
-    "cover_assistance_cover_tw", "cover_assistance_cover_24x7",
-    "cover_key_protect", "cover_daily_allowance_7days", "cover_emi_protection",
-    "cover_is_side_car", "addr_perm_same_as_comm", "continue_to_buy",
-    "validate_customer", "upload_document", "save_proposal",
-    "proceed_to_payment", "click_get_coverage_details",
-    "click_calculate_premium", "is_active",
+    "is_new_vehicle",
+    "addr_perm_same_as_comm",
+    "continue_to_buy",
+    "validate_customer",
+    "upload_document",
+    "save_proposal",
+    "proceed_to_payment",
+    "click_get_coverage_details",
+    "click_calculate_premium",
+    "is_active",
+    *_COVER_BOOL_KEYS,
 )
 
 
 def save_scrape_input(data: dict) -> int:
     """Persist explicitly supplied values; never synthesize scrape inputs."""
     row = dict(data)
+
+    # --- Validate required fields in a single pass ---
     missing = [
         key for key in _REQUIRED_FIELDS
         if key not in row or row[key] is None
         or (isinstance(row[key], str) and not row[key].strip())
     ]
     if missing:
-        raise ValueError(
-            "Missing required scrape-input values: " + ", ".join(missing)
-        )
-    invalid_booleans = [
-        key for key in _BOOLEAN_FIELDS if not isinstance(row[key], bool)
-    ]
+        raise ValueError("Missing required scrape-input values: " + ", ".join(missing))
+
+    invalid_booleans = [key for key in _BOOLEAN_FIELDS if not isinstance(row[key], bool)]
     if invalid_booleans:
         raise ValueError(
-            "Scrape-input values must be booleans: "
-            + ", ".join(invalid_booleans)
+            "Scrape-input values must be booleans: " + ", ".join(invalid_booleans)
         )
-    nil_depreciation_first_time = row.get("cover_nil_depreciation_first_time")
-    if row["cover_nil_depreciation"] and not isinstance(
-        nil_depreciation_first_time, bool
-    ):
+
+    nil_first_time = row.get("cover_nil_depreciation_first_time")
+    if row["cover_nil_depreciation"] and not isinstance(nil_first_time, bool):
         raise ValueError(
-            "cover_nil_depreciation_first_time is required when "
-            "cover_nil_depreciation is true."
+            "cover_nil_depreciation_first_time is required when cover_nil_depreciation is true."
         )
-    if nil_depreciation_first_time is not None and not isinstance(
-        nil_depreciation_first_time, bool
-    ):
+    if nil_first_time is not None and not isinstance(nil_first_time, bool):
         raise ValueError("cover_nil_depreciation_first_time must be a boolean.")
-    proposal_actions = (
-        row["upload_document"], row["save_proposal"], row["proceed_to_payment"]
-    )
-    if any(proposal_actions) and not row["continue_to_buy"]:
-        raise ValueError(
-            "Upload, save, and payment actions require continue_to_buy to be true."
-        )
-    if any(proposal_actions) and not row["validate_customer"]:
-        raise ValueError(
-            "Upload, save, and payment actions require validate_customer to be true."
-        )
-    if row["continue_to_buy"] and not row["click_get_coverage_details"]:
-        raise ValueError(
-            "continue_to_buy requires click_get_coverage_details to be true."
-        )
-    if row["continue_to_buy"] and not row["click_calculate_premium"]:
-        raise ValueError(
-            "continue_to_buy requires click_calculate_premium to be true."
-        )
-    if row["proceed_to_payment"] and not row["save_proposal"]:
-        raise ValueError(
-            "proceed_to_payment requires save_proposal to be true."
-        )
-    if row["continue_to_buy"]:
-        proposal_required = ("cust_first_name", "cust_last_name")
-        missing_proposal = [
-            key for key in proposal_required
-            if not row.get(key) or not str(row[key]).strip()
-        ]
-        if missing_proposal:
-            raise ValueError(
-                "Missing required proposal DB values: " + ", ".join(missing_proposal)
-            )
-        if row["validate_customer"]:
-            vehicle_required = ("engine_number", "chassis_number")
-            missing_vehicle = [
-                key for key in vehicle_required
-                if not row.get(key) or not str(row[key]).strip()
-            ]
-            if missing_vehicle:
-                raise ValueError(
-                    "Missing required proposal DB values: "
-                    + ", ".join(missing_vehicle)
-                )
-        if row["validate_customer"] and row["cover_pa_to_owner_driver"]:
-            nominee_required = (
-                "nominee_name", "nominee_dob", "nominee_relation", "nominee_age"
-            )
-            missing_nominee = [
-                key for key in nominee_required
-                if not row.get(key) or not str(row[key]).strip()
-            ]
-            if missing_nominee:
-                raise ValueError(
-                    "Missing required nominee DB values: "
-                    + ", ".join(missing_nominee)
-                )
-    if row["continue_to_buy"] and row["upload_document"]:
-        for key in ("upload_doc_type", "upload_doc_path"):
-            if not row.get(key) or not str(row[key]).strip():
-                raise ValueError(f"{key} is required when upload_document is true.")
-        document_path = Path(row["upload_doc_path"])
-        if not document_path.is_absolute():
-            document_path = Path(__file__).resolve().parents[1] / document_path
-        if not document_path.is_file():
-            raise ValueError(
-                f"Document configured in the DB row does not exist: {document_path}"
-            )
+
+    validate_workflow_rules(row)
 
     reg_num = row["registration_number"]
     pol_start = row["policy_start_date"]
 
-    with _conn() as c:
+    with get_connection() as c:
         with c.cursor() as cur:
             # 1. Master Table: insurance_quote
             cur.execute("""
                 INSERT INTO insurance_quote (
-                    registration_number, policy_start_date, purchase_date,
+                    automation_config_id, registration_number, policy_start_date, purchase_date,
                     business_type, customer_type, continue_to_buy, validate_customer,
                     upload_document, upload_doc_type, upload_doc_path, save_proposal,
                     proceed_to_payment, click_get_coverage_details,
                     click_calculate_premium, is_active, notes, updated_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
                 )
                 ON CONFLICT (registration_number, policy_start_date)
                 DO UPDATE SET
+                    automation_config_id = COALESCE(EXCLUDED.automation_config_id, insurance_quote.automation_config_id),
                     purchase_date = EXCLUDED.purchase_date,
                     business_type = EXCLUDED.business_type,
                     customer_type = EXCLUDED.customer_type,
@@ -237,6 +118,7 @@ def save_scrape_input(data: dict) -> int:
                     updated_at = NOW()
                 RETURNING id;
             """, (
+                row.get("automation_config_id"),
                 reg_num, pol_start,                 row["purchase_date"],
                 row["business_type"], row["customer_type"],
                 row["continue_to_buy"], row["validate_customer"],
@@ -253,8 +135,9 @@ def save_scrape_input(data: dict) -> int:
                 INSERT INTO vehicle_details (
                     quote_id, registration_number, rto_location, make_model_variant,
                     vehicle_make_model, fuel_type, manufacturing_year, manufacturing_month, idv,
-                    engine_number, chassis_number, is_new_vehicle, ncb_eligibility, discount_percent
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    engine_number, chassis_number, seating_capacity, vehicle_segment,
+                    is_new_vehicle, ncb_eligibility, discount_percent
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (quote_id) DO UPDATE SET
                     registration_number = EXCLUDED.registration_number,
                     rto_location = EXCLUDED.rto_location,
@@ -266,6 +149,8 @@ def save_scrape_input(data: dict) -> int:
                     idv = EXCLUDED.idv,
                     engine_number = EXCLUDED.engine_number,
                     chassis_number = EXCLUDED.chassis_number,
+                    seating_capacity = COALESCE(EXCLUDED.seating_capacity, vehicle_details.seating_capacity),
+                    vehicle_segment = COALESCE(EXCLUDED.vehicle_segment, vehicle_details.vehicle_segment),
                     is_new_vehicle = EXCLUDED.is_new_vehicle,
                     ncb_eligibility = EXCLUDED.ncb_eligibility,
                     discount_percent = EXCLUDED.discount_percent;
@@ -274,6 +159,7 @@ def save_scrape_input(data: dict) -> int:
                 row.get("vehicle_make_model"), row["fuel_type"], row["manufacturing_year"],
                 row["manufacturing_month"], row["idv"],
                 row.get("engine_number"), row.get("chassis_number"),
+                row.get("seating_capacity"), row.get("vehicle_segment"),
                 row["is_new_vehicle"], row["ncb_eligibility"],
                 row["discount_percent"],
             ))
@@ -291,11 +177,11 @@ def save_scrape_input(data: dict) -> int:
                     electric_motor_protect, ev_battery_protection, ev_charger_cover,
                     hospi_cash_30, hospi_cash_15, emergency_medical,
                     assistance_cover_tw_shield, assistance_cover_tw, assistance_cover_24x7,
-                    key_protect, daily_allowance_7days, emi_protection, is_side_car
+                    key_protect, daily_allowance_7days, emi_protection, helmet_cover, is_side_car
                 ) VALUES (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (quote_id) DO UPDATE SET
                     basic_od = EXCLUDED.basic_od,
@@ -332,6 +218,7 @@ def save_scrape_input(data: dict) -> int:
                     key_protect = EXCLUDED.key_protect,
                     daily_allowance_7days = EXCLUDED.daily_allowance_7days,
                     emi_protection = EXCLUDED.emi_protection,
+                    helmet_cover = EXCLUDED.helmet_cover,
                     is_side_car = EXCLUDED.is_side_car;
             """, (
                 quote_id,
@@ -352,7 +239,8 @@ def save_scrape_input(data: dict) -> int:
                 row["cover_emergency_medical"], row["cover_assistance_cover_tw_shield"],
                 row["cover_assistance_cover_tw"], row["cover_assistance_cover_24x7"],
                 row["cover_key_protect"], row["cover_daily_allowance_7days"],
-                row["cover_emi_protection"], row["cover_is_side_car"],
+                row["cover_emi_protection"], bool(row.get("cover_helmet_cover", False)),
+                row["cover_is_side_car"],
             ))
 
             # 4. customer_details
@@ -451,12 +339,12 @@ def get_latest_scrape_input() -> dict | None:
         LIMIT 1;
     """
     try:
-        with _conn() as c:
-            with c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        with get_connection(readonly=True) as c:
+            with get_dict_cursor(c) as cur:
                 cur.execute(sql)
                 row = cur.fetchone()
                 return dict(row) if row else None
-    except Exception as exc:
+    except Exception:
         logger.exception("get_latest_scrape_input failed.")
         raise
 
@@ -465,8 +353,8 @@ def get_scrape_input_by_id(quote_id: int) -> dict | None:
     """Return a specific quote from the master view."""
     sql = "SELECT * FROM v_complete_insurance_quote WHERE quote_id = %s;"
     try:
-        with _conn() as c:
-            with c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        with get_connection(readonly=True) as c:
+            with get_dict_cursor(c) as cur:
                 cur.execute(sql, (quote_id,))
                 row = cur.fetchone()
                 return dict(row) if row else None
@@ -489,10 +377,87 @@ def list_scrape_inputs(limit: int = 20) -> list[dict]:
         LIMIT %s;
     """
     try:
-        with _conn() as c:
-            with c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        with get_connection(readonly=True) as c:
+            with get_dict_cursor(c) as cur:
                 cur.execute(sql, (limit,))
                 return [dict(r) for r in cur.fetchall()]
     except Exception as exc:
         logger.warning("list_scrape_inputs failed: %s", exc)
         return []
+
+
+def activate_scrape_input(quote_id: int) -> dict | None:
+    """Set is_active=TRUE on a quote and return the joined row in one flow."""
+    with get_connection() as c:
+        with get_dict_cursor(c) as cur:
+            cur.execute(
+                "UPDATE insurance_quote SET is_active=TRUE, updated_at=NOW() "
+                "WHERE id=%s RETURNING id;",
+                (quote_id,),
+            )
+            if cur.fetchone() is None:
+                return None
+            cur.execute(
+                "SELECT * FROM v_complete_insurance_quote WHERE quote_id = %s;",
+                (quote_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def list_insurance_quotes(limit: int = 20) -> list[dict]:
+    """List scraped insurance quotes from the relational master table."""
+    sql = """
+        SELECT q.id, q.registration_number, q.policy_start_date, q.proposal_number,
+               q.trace_id, q.business_type, q.scraped_at,
+               v.make_model_variant, v.rto_location,
+               p.total_premium, p.net_premium, p.idv
+        FROM insurance_quote q
+        LEFT JOIN vehicle_details v ON v.quote_id = q.id
+        LEFT JOIN premium_details p ON p.quote_id = q.id
+        ORDER BY q.scraped_at DESC
+        LIMIT %s;
+    """
+    with get_connection(readonly=True) as c:
+        with get_dict_cursor(c) as cur:
+            cur.execute(sql, (limit,))
+            return [dict(r) for r in cur.fetchall()]
+
+
+def get_insurance_quote_complete(quote_id: int) -> dict | None:
+    """Fetch a complete quote row across all 7 tables."""
+    with get_connection(readonly=True) as c:
+        with get_dict_cursor(c) as cur:
+            cur.execute(
+                "SELECT * FROM v_complete_insurance_quote WHERE quote_id = %s;",
+                (quote_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def get_insurance_quote_sections(quote_id: int) -> dict | None:
+    """Fetch all 7 relational sections for a quote in a single database query."""
+    sql = """
+        SELECT
+            row_to_json(q.*)    AS quote,
+            row_to_json(v.*)    AS vehicle_details,
+            row_to_json(c.*)    AS cover_details,
+            row_to_json(cust.*) AS customer_details,
+            row_to_json(nom.*)  AS nominee_details,
+            row_to_json(addr.*) AS address_details,
+            row_to_json(p.*)    AS premium_details
+        FROM insurance_quote q
+        LEFT JOIN vehicle_details  v    ON v.quote_id    = q.id
+        LEFT JOIN cover_details    c    ON c.quote_id    = q.id
+        LEFT JOIN customer_details cust ON cust.quote_id = q.id
+        LEFT JOIN nominee_details  nom  ON nom.quote_id  = q.id
+        LEFT JOIN address_details  addr ON addr.quote_id = q.id
+        LEFT JOIN premium_details  p    ON p.quote_id    = q.id
+        WHERE q.id = %s;
+    """
+    with get_connection(readonly=True) as c:
+        with get_dict_cursor(c) as cur:
+            cur.execute(sql, (quote_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
