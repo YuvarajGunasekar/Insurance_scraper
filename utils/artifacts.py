@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "capture_screenshot",
+    "mask_sensitive",
+    "redact_secrets",
+]
+
 import logging
 from datetime import datetime
 from pathlib import Path

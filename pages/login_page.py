@@ -21,11 +21,12 @@ from utils.artifacts import capture_screenshot
 _TESSERACT_CMD: str | None = None
 _DDDD_OCR_INSTANCE = None
 _OCR_INIT_LOCK = Lock()
+_OCR_CLASSIFY_LOCK = Lock()  # ddddocr is not documented thread-safe; serialize calls
 _SESSION_WRITE_LOCK = Lock()
 
 
 def _get_dddd_ocr():
-    """Return a cached ddddocr.DdddOcr instance in a thread-safe manner."""
+    """Return a cached ddddocr.DdddOcr instance, initialised exactly once."""
     global _DDDD_OCR_INSTANCE
     if _DDDD_OCR_INSTANCE is not None:
         return _DDDD_OCR_INSTANCE
@@ -34,7 +35,6 @@ def _get_dddd_ocr():
             return _DDDD_OCR_INSTANCE
         try:
             import ddddocr
-
             _DDDD_OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
             return _DDDD_OCR_INSTANCE
         except Exception:
@@ -76,12 +76,17 @@ def _ocr_dependencies_available() -> bool:
 
 
 def _solve_with_ddddocr(image_bytes: bytes, logger: logging.Logger) -> str:
-    """Use ddddocr on raw PNG bytes and return uppercase letters, or '' on failure."""
+    """Use ddddocr on raw PNG bytes and return uppercase letters, or '' on failure.
+
+    Classification calls are serialised via _OCR_CLASSIFY_LOCK because
+    ddddocr does not document thread safety on its model inference path.
+    """
     ocr = _get_dddd_ocr()
     if ocr is None:
         return ""
     try:
-        result: str = ocr.classification(image_bytes)
+        with _OCR_CLASSIFY_LOCK:
+            result: str = ocr.classification(image_bytes)
         cleaned = re.sub(r"[^A-Za-z]", "", result).upper()
         if cleaned:
             logger.info("ddddocr CAPTCHA result length=%d", len(cleaned))

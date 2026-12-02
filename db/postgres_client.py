@@ -15,44 +15,50 @@ from __future__ import annotations
 
 import json
 import logging
+from threading import Lock
 
 from db.connection import get_connection, json_param
 from db.cover_registry import cover_map_for_category
 from pages.vehicle_details_page import CoverageDetails
 
 logger = logging.getLogger("scrape_api")
+
+# Thread-safe schema verification guard.
 _SCHEMA_VERIFIED = False
+_SCHEMA_LOCK = Lock()
 
 
 def ensure_table() -> None:
-    """Verify the normalized schema exists; run setup only if missing."""
+    """Verify the normalised schema exists; run setup only if missing (thread-safe)."""
     global _SCHEMA_VERIFIED
     if _SCHEMA_VERIFIED:
         return
-    try:
-        with get_connection(readonly=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT to_regclass('public.insurance_quote'), "
-                    "to_regclass('public.automation_config'), "
-                    "EXISTS ("
-                    "  SELECT 1 FROM information_schema.columns "
-                    "  WHERE table_schema='public' AND table_name='cover_details' "
-                    "  AND column_name='helmet_cover'"
-                    ");"
-                )
-                row = cur.fetchone()
-                if row and row[0] is not None and row[1] is not None and bool(row[2]):
-                    _SCHEMA_VERIFIED = True
-                    return
-    except Exception:
-        pass
+    with _SCHEMA_LOCK:
+        if _SCHEMA_VERIFIED:  # double-checked inside the lock
+            return
+        try:
+            with get_connection(readonly=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT to_regclass('public.insurance_quote'), "
+                        "to_regclass('public.automation_config'), "
+                        "EXISTS ("
+                        "  SELECT 1 FROM information_schema.columns "
+                        "  WHERE table_schema='public' AND table_name='cover_details' "
+                        "  AND column_name='helmet_cover'"
+                        ");"
+                    )
+                    row = cur.fetchone()
+                    if row and row[0] is not None and row[1] is not None and bool(row[2]):
+                        _SCHEMA_VERIFIED = True
+                        return
+        except Exception:
+            pass
 
-    from db.init_db import setup_database
-
-    setup_database()
-    _SCHEMA_VERIFIED = True
-    logger.info("[OK] Normalized database schema is ready.")
+        from db.init_db import setup_database
+        setup_database()
+        _SCHEMA_VERIFIED = True
+        logger.info("[OK] Normalised database schema is ready.")
 
 
 # ---------------------------------------------------------------------------

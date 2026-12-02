@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "save_automation_config",
+    "get_active_automation_config",
+    "get_automation_config_by_id",
+    "list_automation_configs",
+    "activate_automation_config",
+    "sanitize_automation_config",
+]
+
 import logging
 from typing import Any
 from urllib.parse import urlparse

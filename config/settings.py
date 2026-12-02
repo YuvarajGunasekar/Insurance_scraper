@@ -12,16 +12,22 @@ from urllib.parse import urlparse
 
 from dotenv import dotenv_values, load_dotenv
 
+# Re-export helpers from config.helpers so existing imports like
+# `from config.settings import _get_int` continue to work unchanged.
+from config.helpers import (  # noqa: F401  (re-exported for back-compat)
+    ConfigurationError,
+    get_bool as _get_bool,
+    get_float as _get_float,
+    get_int as _get_int,
+    get_env_str,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = PROJECT_ROOT / ".env"
 ENV_FILE_VALUES = dotenv_values(ENV_FILE)
 load_dotenv(ENV_FILE)
 
 _logger = logging.getLogger(__name__)
-
-
-class ConfigurationError(ValueError):
-    """Raised when required environment configuration is missing or invalid."""
 
 
 def load_project_env(*, override: bool = False) -> dict[str, str | None]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["LoginTaskManager", "LoginTaskStatus", "LoginTask", "LoginTaskError"]
+
 import logging
 import time
 from dataclasses import dataclass, replace
@@ -81,9 +83,8 @@ class LoginTaskManager:
         self._task_options: dict[UUID, dict[str, object]] = {}
         self._active_keys: dict[tuple[str, ...], UUID] = {}
         self._threads: dict[UUID, Thread] = {}
-        # Read config once at startup; individual tasks re-read only when
-        # the DB config overrides specific keys.
-        self._config = self._read_nonsecret_config()
+        # Use the module-level singleton — never re-reads .env after import.
+        self._config = _NONSECRET_CONFIG
         self._max_history = int(self._config["task_max_history"])
         self._retention_seconds = int(self._config["task_retention_seconds"])
         self._max_text_length = int(self._config["max_text_length"])
@@ -544,123 +545,56 @@ class LoginTaskManager:
             for name, value in updates.items():
                 setattr(task, name, value)
 
-    @staticmethod
-    def _read_nonsecret_config() -> dict[str, object]:
-        file_values = dotenv_values(ENV_FILE)
-        try:
-            browser = get_env_str("BROWSER", "chromium", env_file_values=file_values).lower()
-            if browser not in {"chromium", "firefox", "webkit"}:
-                raise LoginTaskError("BROWSER must be chromium, firefox, or webkit.")
 
-            timeout_ms = _get_int("TIMEOUT_MS", 10000, min_value=1, env_file_values=file_values)
-            navigation_timeout_ms = _get_int(
-                "NAVIGATION_TIMEOUT_MS", 60000, min_value=1, env_file_values=file_values
-            )
-            download_timeout_ms = _get_int(
-                "DOWNLOAD_TIMEOUT_MS", 60000, min_value=1, env_file_values=file_values
-            )
-            max_attempts = _get_int(
-                "MAX_ATTEMPTS", 1, min_value=1, max_value=3, env_file_values=file_values
-            )
-            retry_backoff_seconds = _get_float(
-                "RETRY_BACKOFF_SECONDS",
-                1.0,
-                min_value=0.0,
-                max_value=30.0,
-                env_file_values=file_values,
-            )
-            login_max_attempts = _get_int(
-                "LOGIN_MAX_ATTEMPTS",
-                max(max_attempts, 5),
-                min_value=1,
-                max_value=10,
-                env_file_values=file_values,
-            )
-            captcha_timeout_ms = _get_int(
-                "LOGIN_CAPTCHA_TIMEOUT_MS", 300000, min_value=1000, env_file_values=file_values
-            )
-            keep_open_ms = _get_int(
-                "LOGIN_KEEP_OPEN_MS", 0, min_value=0, env_file_values=file_values
-            )
-            poll_interval_ms = _get_int(
-                "POLL_INTERVAL_MS", 400, min_value=50, max_value=5000, env_file_values=file_values
-            )
-            ui_settle_ms = _get_int(
-                "UI_SETTLE_MS", 200, min_value=0, max_value=5000, env_file_values=file_values
-            )
-            max_captcha_attempts = _get_int(
-                "MAX_CAPTCHA_ATTEMPTS", 10, min_value=1, max_value=20, env_file_values=file_values
-            )
-            max_concurrent = _get_int(
-                "LOGIN_MAX_CONCURRENT_TASKS", 3, min_value=1, max_value=20, env_file_values=file_values
-            )
-            task_max_history = _get_int(
-                "TASK_MAX_HISTORY", 500, min_value=10, env_file_values=file_values
-            )
-            task_retention_seconds = _get_int(
-                "TASK_RETENTION_SECONDS", 3600, min_value=60, env_file_values=file_values
-            )
-            max_text_length = _get_int(
-                "MAX_TASK_TEXT_LENGTH", 1000, min_value=100, env_file_values=file_values
-            )
+# ---------------------------------------------------------------------------
+# Module-level config singleton — read once at import, never again
+# ---------------------------------------------------------------------------
 
-            return {
-                "username_selector": get_env_str(
-                    "USERNAME_SELECTOR", 'input[name="username"]', env_file_values=file_values
-                ),
-                "password_selector": get_env_str(
-                    "PASSWORD_SELECTOR", 'input[name="password"]', env_file_values=file_values
-                ),
-                "captcha_selector": get_env_str(
-                    "CAPTCHA_SELECTOR", "", env_file_values=file_values
-                ),
-                "login_button_selector": get_env_str(
-                    "LOGIN_BUTTON_SELECTOR", 'button[type="submit"]', env_file_values=file_values
-                ),
-                "success_selector": get_env_str(
-                    "SUCCESS_SELECTOR", "", env_file_values=file_values
-                ),
-                "failure_selector": get_env_str(
-                    "FAILURE_SELECTOR", "", env_file_values=file_values
-                ),
-                "browser": browser,
-                "headless": _get_bool("HEADLESS", False, env_file_values=file_values),
-                "timeout_ms": timeout_ms,
-                "navigation_timeout_ms": navigation_timeout_ms,
-                "download_timeout_ms": download_timeout_ms,
-                "max_attempts": max_attempts,
-                "retry_backoff_seconds": retry_backoff_seconds,
-                "login_max_attempts": login_max_attempts,
-                "captcha_timeout_ms": captcha_timeout_ms,
-                "keep_open_ms": keep_open_ms,
-                "poll_interval_ms": poll_interval_ms,
-                "ui_settle_ms": ui_settle_ms,
-                "max_captcha_attempts": max_captcha_attempts,
-                "allow_manual_captcha_fallback": _get_bool(
-                    "ALLOW_MANUAL_CAPTCHA_FALLBACK", True, env_file_values=file_values
-                ),
-                "vehicle_details_url": get_env_str(
-                    "VEHICLE_DETAILS_URL", "", env_file_values=file_values
-                ),
-                "session_check_url": get_env_str(
-                    "SESSION_CHECK_URL", "", env_file_values=file_values
-                ),
-                "login_path_marker": get_env_str(
-                    "PORTAL_LOGIN_PATH_MARKER", "IMDLogin", env_file_values=file_values
-                ),
-                "session_dir": resolve_project_path(
-                    "SESSION_DIR", ".auth", env_file_values=file_values
-                ),
-                "screenshots_dir": resolve_project_path(
-                    "SCREENSHOTS_DIR", "screenshots", env_file_values=file_values
-                ),
-                "logs_dir": resolve_project_path(
-                    "LOGS_DIR", "logs", env_file_values=file_values
-                ),
-                "max_concurrent_tasks": max_concurrent,
-                "task_max_history": task_max_history,
-                "task_retention_seconds": task_retention_seconds,
-                "max_text_length": max_text_length,
-            }
-        except ConfigurationError as exc:
-            raise LoginTaskError(str(exc)) from exc
+def _load_nonsecret_config() -> dict[str, object]:
+    """Read all non-secret runtime settings from .env once at module import."""
+    file_values = dotenv_values(ENV_FILE)
+    try:
+        browser = get_env_str("BROWSER", "chromium", env_file_values=file_values).lower()
+        if browser not in {"chromium", "firefox", "webkit"}:
+            raise LoginTaskError("BROWSER must be chromium, firefox, or webkit.")
+
+        max_attempts = _get_int("MAX_ATTEMPTS", 1, min_value=1, max_value=3, env_file_values=file_values)
+
+        return {
+            "username_selector": get_env_str("USERNAME_SELECTOR", 'input[name="username"]', env_file_values=file_values),
+            "password_selector": get_env_str("PASSWORD_SELECTOR", 'input[name="password"]', env_file_values=file_values),
+            "captcha_selector": get_env_str("CAPTCHA_SELECTOR", "", env_file_values=file_values),
+            "login_button_selector": get_env_str("LOGIN_BUTTON_SELECTOR", 'button[type="submit"]', env_file_values=file_values),
+            "success_selector": get_env_str("SUCCESS_SELECTOR", "", env_file_values=file_values),
+            "failure_selector": get_env_str("FAILURE_SELECTOR", "", env_file_values=file_values),
+            "browser": browser,
+            "headless": _get_bool("HEADLESS", False, env_file_values=file_values),
+            "timeout_ms": _get_int("TIMEOUT_MS", 10000, min_value=1, env_file_values=file_values),
+            "navigation_timeout_ms": _get_int("NAVIGATION_TIMEOUT_MS", 60000, min_value=1, env_file_values=file_values),
+            "download_timeout_ms": _get_int("DOWNLOAD_TIMEOUT_MS", 60000, min_value=1, env_file_values=file_values),
+            "max_attempts": max_attempts,
+            "retry_backoff_seconds": _get_float("RETRY_BACKOFF_SECONDS", 1.0, min_value=0.0, max_value=30.0, env_file_values=file_values),
+            "login_max_attempts": _get_int("LOGIN_MAX_ATTEMPTS", max(max_attempts, 5), min_value=1, max_value=10, env_file_values=file_values),
+            "captcha_timeout_ms": _get_int("LOGIN_CAPTCHA_TIMEOUT_MS", 300000, min_value=1000, env_file_values=file_values),
+            "keep_open_ms": _get_int("LOGIN_KEEP_OPEN_MS", 0, min_value=0, env_file_values=file_values),
+            "poll_interval_ms": _get_int("POLL_INTERVAL_MS", 400, min_value=50, max_value=5000, env_file_values=file_values),
+            "ui_settle_ms": _get_int("UI_SETTLE_MS", 200, min_value=0, max_value=5000, env_file_values=file_values),
+            "max_captcha_attempts": _get_int("MAX_CAPTCHA_ATTEMPTS", 10, min_value=1, max_value=20, env_file_values=file_values),
+            "allow_manual_captcha_fallback": _get_bool("ALLOW_MANUAL_CAPTCHA_FALLBACK", True, env_file_values=file_values),
+            "vehicle_details_url": get_env_str("VEHICLE_DETAILS_URL", "", env_file_values=file_values),
+            "session_check_url": get_env_str("SESSION_CHECK_URL", "", env_file_values=file_values),
+            "login_path_marker": get_env_str("PORTAL_LOGIN_PATH_MARKER", "IMDLogin", env_file_values=file_values),
+            "session_dir": resolve_project_path("SESSION_DIR", ".auth", env_file_values=file_values),
+            "screenshots_dir": resolve_project_path("SCREENSHOTS_DIR", "screenshots", env_file_values=file_values),
+            "logs_dir": resolve_project_path("LOGS_DIR", "logs", env_file_values=file_values),
+            "max_concurrent_tasks": _get_int("LOGIN_MAX_CONCURRENT_TASKS", 3, min_value=1, max_value=20, env_file_values=file_values),
+            "task_max_history": _get_int("TASK_MAX_HISTORY", 500, min_value=10, env_file_values=file_values),
+            "task_retention_seconds": _get_int("TASK_RETENTION_SECONDS", 3600, min_value=60, env_file_values=file_values),
+            "max_text_length": _get_int("MAX_TASK_TEXT_LENGTH", 1000, min_value=100, env_file_values=file_values),
+        }
+    except ConfigurationError as exc:
+        raise LoginTaskError(str(exc)) from exc
+
+
+# Read once at import — shared across all LoginTaskManager instances.
+_NONSECRET_CONFIG: dict[str, object] = _load_nonsecret_config()

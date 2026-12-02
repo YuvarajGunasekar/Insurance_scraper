@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["configure_logger", "LOGGER_NAME"]
+
 import logging
 import sys
 from logging.handlers import RotatingFileHandler

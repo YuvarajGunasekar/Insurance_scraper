@@ -331,10 +331,15 @@ def save_scrape_input(data: dict) -> int:
 
 
 def get_latest_scrape_input() -> dict | None:
-    """Return the latest active quote configuration without modifying DB values."""
+    """Return the latest active quote configuration created within the last 90 days.
+
+    A staleness window prevents an ancient is_active=TRUE row from silently
+    driving a scrape run days or weeks after it was created.
+    """
     sql = """
         SELECT * FROM v_complete_insurance_quote
         WHERE is_active = TRUE
+          AND updated_at >= NOW() - INTERVAL '90 days'
         ORDER BY updated_at DESC, quote_id DESC
         LIMIT 1;
     """

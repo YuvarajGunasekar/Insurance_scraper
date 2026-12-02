@@ -1,6 +1,16 @@
-"""Centralized PostgreSQL configuration, connection pooling, and compatibility helpers."""
+"""Centralised PostgreSQL configuration, connection pooling, and compatibility helpers."""
 
 from __future__ import annotations
+
+__all__ = [
+    "get_pg_config",
+    "get_connection",
+    "get_dict_cursor",
+    "json_param",
+    "close_pool",
+    "connect_direct",
+    "OperationalError",
+]
 
 import logging
 import os
