@@ -69,7 +69,8 @@ def _required_db_bool(db: dict, key: str) -> bool:
 
 
 def _normalize_policy_start_date(value: str, today: date | None = None) -> str:
-    """Validate the DB policy date against the portal's no-past-date rule."""
+    """Validate the DB policy date; auto-advance to today if stored date is in the past."""
+    _today = today or date.today()
     parsed = None
     for date_format in ("%d-%m-%Y", "%Y-%m-%d"):
         try:
@@ -81,11 +82,13 @@ def _normalize_policy_start_date(value: str, today: date | None = None) -> str:
         raise ValueError(
             "Active DB scrape-input policy_start_date must use DD-MM-YYYY or YYYY-MM-DD."
         )
-    if parsed < (today or date.today()):
-        raise ValueError(
-            f"Active DB scrape-input policy_start_date '{value}' is in the past; "
-            "enter today or a future date in the database."
+    if parsed < _today:
+        logging.getLogger("scrape_api").warning(
+            "policy_start_date '%s' is in the past; auto-advancing to today (%s).",
+            value,
+            _today.strftime("%d-%m-%Y"),
         )
+        return _today.strftime("%d-%m-%Y")
     return parsed.strftime("%d-%m-%Y")
 
 
